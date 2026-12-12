@@ -28,8 +28,8 @@ def _load_text(path: Path) -> str:
     return path.read_text(encoding="utf-8")
 
 
-def _load_yaml_or_json(path: Path) -> Dict[str, Any]:
-    text = _load_text(path)
+def parse_config_text(text: str) -> Dict[str, Any]:
+    """Parse editor and file configurations with identical validation and safe error locations."""
     try:
         import yaml
     except ImportError:
@@ -83,6 +83,7 @@ def _extract_llm4ad_knobs(data: Dict[str, Any]) -> Dict[str, Any]:
 class TaskConfig:
     id: str
     eval_kwargs: Dict[str, Any] = field(default_factory=dict)
+    trainable_params: Optional[List[str]] = None
 
 
 @dataclass
@@ -128,6 +129,14 @@ class RunConfig:
     def validate(self) -> None:
         """Check mutable settings again after CLI or UI overrides."""
         _validate_seeds(self.seeds, "run")
+        for task in self.tasks:
+            names = task.trainable_params
+            if names is not None and (
+                not isinstance(names, list) or not names
+                or any(not isinstance(n, str) or not n.strip() for n in names)
+                or len(set(names)) != len(names)
+            ):
+                raise ValueError("Task trainable_params must be a non-empty list of distinct names")
         if type(self.max_workers) is not int or self.max_workers < 1:
             raise ValueError("max_workers must be a positive integer")
         if type(self.fail_fast) is not bool:
@@ -174,7 +183,8 @@ class RunConfig:
                     raise ValueError(f"Task entry {index} is missing an ID")
                 eval_kwargs = dict(default_eval)
                 eval_kwargs.update(_as_dict(item.get("eval_kwargs")))
-                tasks.append(TaskConfig(id=str(task_id), eval_kwargs=eval_kwargs))
+                tasks.append(TaskConfig(id=str(task_id), eval_kwargs=eval_kwargs,
+                                        trainable_params=item.get("trainable_params")))
             else:
                 raise ValueError(f"Task entry {index} must be a name or mapping")
 
@@ -257,7 +267,8 @@ class RunConfig:
             "resume": self.resume,
             "job_timeout": self.job_timeout,
             "tasks": [
-                {"id": task.id, "eval_kwargs": dict(task.eval_kwargs)}
+                {"id": task.id, "eval_kwargs": dict(task.eval_kwargs),
+                 **({"trainable_params": list(task.trainable_params)} if task.trainable_params else {})}
                 for task in self.tasks
             ],
             "llm": dict(self.llm),
@@ -283,7 +294,7 @@ class RunConfig:
 
 def load_config(path: str | Path) -> RunConfig:
     config_path = Path(path)
-    data = _load_yaml_or_json(config_path)
+    data = parse_config_text(_load_text(config_path))
     return RunConfig.from_dict(data)
 
 

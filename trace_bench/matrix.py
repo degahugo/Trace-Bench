@@ -97,6 +97,10 @@ def expand_matrix(config: RunConfig) -> List[JobSpec]:
         for trainer in config.trainers:
             variants = trainer.params_variants or [{}]
             for params in variants:
+                if task.trainable_params is not None:
+                    if params.get("frozen_params") or params.get("trainable_params"):
+                        raise ValueError("Choose targets on the task or in trainer variants, not both.")
+                    params = {**params, "trainable_params": list(task.trainable_params)}
                 for seed in trainer.seeds or config.seeds:
                     resolved = resolve_job_kwargs(task, trainer, params)
                     job_id = compute_job_id(task.id, trainer.id, resolved, seed)

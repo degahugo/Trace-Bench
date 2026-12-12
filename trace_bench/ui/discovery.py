@@ -34,7 +34,8 @@ def _read_text(path: Path) -> str:
 
 def _read_json(path: Path) -> Dict[str, Any]:
     try:
-        return json.loads(_read_text(path) or "{}")
+        value = json.loads(_read_text(path) or "{}")
+        return value if isinstance(value, dict) else {}
     except Exception:
         return {}
 
@@ -98,6 +99,14 @@ def _iter_run_dirs(root: Path, max_depth: int = 4):
             yield path
 
 
+def _count(value: Any) -> int:
+    """Treat incomplete counts in partially written summaries as unknown."""
+    try:
+        return max(0, int(value))
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
 def discover_runs(runs_dir: str | Path) -> List[RunRecord]:
     runs_root = Path(runs_dir)
     if not runs_root.exists():
@@ -113,7 +122,7 @@ def discover_runs(runs_dir: str | Path) -> List[RunRecord]:
         summary = _read_json(entry / "summary.json")
         manifest = _read_json(meta_dir / "manifest.json")
         generated_at = str(manifest.get("generated_at") or "")
-        total_jobs = int(summary.get("total_jobs") or 0)
+        total_jobs = _count(summary.get("total_jobs"))
         counts = summary.get("counts") or {}
         if not isinstance(counts, dict):
             counts = {}
@@ -128,13 +137,18 @@ def discover_runs(runs_dir: str | Path) -> List[RunRecord]:
                 run_dir=entry,
                 generated_at=generated_at,
                 total_jobs=total_jobs,
-                counts={str(k): int(v) for k, v in counts.items() if isinstance(k, str)},
+                counts={str(k): _count(v) for k, v in counts.items() if isinstance(k, str)},
                 label=label,
             )
         )
 
     records.sort(key=lambda r: r.run_dir.stat().st_mtime if r.run_dir.exists() else 0, reverse=True)
     return records
+
+
+def run_choices(root: str | Path, exclude: str = "") -> list[tuple[str, str]]:
+    """Use paths as values so nested runs with identical IDs remain distinguishable."""
+    return [(r.label or r.run_id, str(r.run_dir)) for r in discover_runs(root) if str(r.run_dir) != exclude]
 
 
 def load_run_summary(run_dir: str | Path) -> Dict[str, Any]:
@@ -187,6 +201,7 @@ def load_job_details(run_dir: str | Path, job_id: str) -> Dict[str, Any]:
     return {
         "job_dir": str(job_dir),
         "job_meta": job_meta,
+        "evaluation": _read_json(job_dir / "artifacts" / "evaluation.json"),
         "job_results": job_results,
         "events_head": events_head,
         "stdout_tail": stdout_tail,
@@ -231,6 +246,7 @@ def filter_results_rows(
 __all__ = [
     "RunRecord",
     "discover_runs",
+    "run_choices",
     "load_run_summary",
     "load_job_details",
     "filter_results_rows",

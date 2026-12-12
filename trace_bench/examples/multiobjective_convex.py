@@ -227,8 +227,8 @@ def build_trace_problem(**eval_kwargs):
     objective_mode = eval_kwargs.get("objective_mode", "weighted")
 
     env = SixHumpCamelEnv(horizon=200, norm_coef=1.0, seed=seed)
-    instruction = env.reset()
-    initial_input = instruction.split("\n")[0].strip()
+    env.reset()
+    initial_input = f"x = {env.prev_x.tolist()}"
 
     param = trace.node(
         initial_input,

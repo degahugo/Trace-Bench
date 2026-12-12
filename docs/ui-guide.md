@@ -19,7 +19,9 @@ Options:
 | `--share` | `False` | Publish an authenticated, read-only snapshot of run counts |
 | `--port` | Gradio default | Override the server port |
 
-The UI opens three tabs: **Launch Run**, **Browse Runs**, and **Job Inspector**.
+The local operator UI has six built-in tabs. Browse Runs, Job Inspector and Compare
+share the selected run. Optimisation setup reads the configuration from Launch Run.
+Human review receives requests from the current browser's live session.
 
 The operator interface binds to loopback, including in Colab. Use the private
 kernel port proxy as in the [DEA notebook](../notebooks/10_dea_openrouter.ipynb).
@@ -29,131 +31,98 @@ Local saves create a new YAML or JSON file directly inside the configs directory
 
 ---
 
-## Tab 1: Launch Run
+## Launch Run
 
-![Launch Run Tab](assets/ui-launch-tab.png)
+Start with `configs/smoke.yaml` for an offline stub check. The **config source**
+radio controls what runs. Picker and upload read the selected file. Building a
+configuration or editing the draft activates **editor**. Saving creates a new
+file in the repository's configs directory. The directory control in the
+upload panel only changes where the picker looks for files.
 
-The left panel configures the LLM provider and selects what to run.
-The right panel sets execution overrides and shows live results.
+**Build from tasks and trainers** creates a fresh draft. Search for tasks by
+name. The default suites include LLM4AD, internal tasks, Trace examples,
+VeriBench and HF. Choose **hf** for BBEH and QA, **dea** for document tasks
+or **terminal_bench** for Harbor. Switching suites preserves the selection.
+Check applicability under **Architectures and discovery** before building.
 
-### LLM setup
+| Builder control | Effect |
+| --- | --- |
+| Seeds | Distinct integers separated by commas. The run matrix expands every task and trainer variant over its seeds. |
+| Steps and batch size | Apply to PrioritySearch, GEPA and OptimizeAnything. Other trainers use their own options in YAML. |
+| Candidates and proposals | Separate PrioritySearch controls. A proposal is an optimizer request. A candidate is a state the search explores. |
+| Train, validation, test | HF and DEA only. Blank inherits dataset defaults. An explicit test size of zero excludes the test split. DEA requires validation. |
+| Model | The builder writes the provider, endpoint and model into YAML. Choose Ollama with an installed `ollama_chat/model:tag` for a local optimizer. |
 
-Choose a **provider** (`openai`, `openrouter`, or `custom`). The base URL and
-model placeholder update automatically. Leave the key blank to use the
-server environment, such as `OPENROUTER_API_KEY`. A manual override updates
-the UI process environment and may affect subsequent runs.
+Set per-task options in `eval_kwargs`. DEA can use separate generation,
+embedding and judging services. Terminal-Bench needs its own Harbor model
+and environment in real mode. A local optimizer alone cannot make these
+services local. For the RAG research team, held-out scoring is disabled
+unless `include_test: true` is set.
 
-### Task and trainer discovery
+**Preview plan** resolves the active source, overrides, job count, seeds,
+trainer budgets and requested split sizes without constructing a task or
+calling a model. It cannot verify optional backends, dataset availability,
+the actual number of calls or the price. Check the mode before pressing **Run**.
 
-Click **Discover Tasks** or **Discover Trainers** to populate the checkbox
-lists. Use the **bench filter** dropdown (`llm4ad`, `veribench`, etc.) to
-narrow the task list. Selected tasks and trainers feed into the config editor.
+| Run control | Effect |
+| --- | --- |
+| Mode | Inherit the active file or draft, or override with `stub` or `real`. New drafts default to `stub`. |
+| Workers | Zero inherits the configuration. The builder starts with one worker. |
+| Provider override | Explicitly replace the provider, base URL and model for this launch. A separate `llm.dspy_model` is retained. |
+| Key | Optional with a provider override. Prefer server environment variables. UI launches serialize and restore provider environment variables after execution. Keep the operator UI private. |
+| Timeout | Blank inherits the configuration. The fallback is 600 seconds in real mode and zero in stub mode. Explicit zero disables the timeout. |
+| Resume policy and force | Use `auto`, `failed` or `none`. Force reruns all jobs. |
+| Logger | Replaces the logger for every trainer. |
+| Task root | Shared by discovery, architecture checks, launch and resume. |
 
-### Config source
+The run log and first eight job changes appear after completion. For an
+interrupt, use the host terminal or notebook. The shared run selector follows
+the completed run. It never uses the newest sibling as a substitute for a failed launch.
 
-Select one of three sources via the **config source** radio:
+## Browse Runs
 
-- **picker** -- choose a YAML file from the `configs/` directory dropdown.
-- **upload** -- drag-and-drop a local YAML/JSON file.
-- **editor** -- write or modify YAML directly in the code editor.
+Use **Refresh runs** after an external run finishes. Select a run by its path
+relative to `runs_dir`. Filters apply to the job table. The leaderboard covers
+the full run and reports the best seed for each configuration. Use **Compare**
+to inspect spread across seeds. Expand **Config & metadata** for the saved
+configuration, environment, summary, manifest and file index.
 
-Click **Build config from selected Methods/Tasks** to generate a config from
-the checkbox selections. Select **editor** to run the edited YAML. For DEA,
-choose the `dea` bench filter, select `dea:demo` and a trainer, then set
-**mode override** to `stub` for an offline check. Add dataset and scoring
-options under each task's `eval_kwargs`. The **picker** and **upload**
-sources read their files directly and ignore editor changes.
+The TensorBoard panel shows a command and can start the local server.
+**Resume selected run** uses the saved mode, model and configuration, including
+any real provider calls. In-place resume preserves the selected directory,
+including nested runs. Creating a new run writes under the shared runs directory.
 
-![Config Editor](assets/ui-launch-config-editor.png)
+## Job Inspector
 
-### Run controls
+The job list follows the selected run. Choose a task, trainer, seed and ID.
+Review the evaluation split, example counts, selection rule, scores, token
+scope and warnings. For PrioritySearch the panel also shows recent candidate
+validation lines when present in the log tail. A completed step can produce no
+usable proposals. Check the evaluation and the actual states before concluding
+that a score change reflects learning.
 
-| Control | Purpose |
-|---------|---------|
-| **mode override** | Blank inherits the source configuration. Generated configurations start in `stub`. |
-| **max_workers** | Override concurrency (`0` = keep config value) |
-| **resume** | Override resume mode (`auto`, `failed`, `none`) |
-| **logger override** | Replace the logger for every trainer (e.g. `TensorboardLogger`) |
-| **job_timeout** | Blank inherits the configuration. An unspecified timeout defaults to 600 seconds in real mode and 0 in stub mode. Explicit 0 disables it. |
-| **force rerun** | Re-execute all jobs, ignoring prior results |
-| **verbose trainer** | Enable verbose logging output |
+Expand the details for per-example results, paired statistics and checks in
+`artifacts/evaluation.json`, initial, best and final states, recent state history,
+job metadata, results, events and captured output.
 
-Press **Run** to start. The **Run log** textbox and **Latest summary.json**
-panel update when the run finishes. **Refresh latest run view** reloads the
-most recent run at any time. **How to interrupt this run** displays instructions.
-Use the notebook or terminal interrupt control to stop the process.
+## Compare
 
-The setup tab maps steps and batch size to PrioritySearch, GEPA and
-OptimizeAnything. Candidates per step apply to PrioritySearch and live sessions.
-Explicit trainer overrides take precedence. NoOp ignores search budgets.
-Live sessions support scalar and weighted scoring. Use benchmark export
-for Pareto selection. A final human decision occurs on the last completed
-scheduled step. An early budget stop preserves the last accepted candidate.
+Each bar is one job. The **final** view shows the last evaluated score minus
+the initial score. **Retained** uses the selected score instead. A negative
+final change can coexist with zero retained change if the runner keeps the
+initial state. For a component metric the chart compares initial and final
+values. Select **Lower is better** for a loss. Positive gain then means a decrease.
 
----
+Use **Additional runs** to put separate experiments on the chart. The other
+panels still use the primary run. Bars scale separately by task, evaluation
+split and selection rule. Read the numeric values and inspect the variant
+before comparing. A training fallback, validation result and held-out test
+answer different questions. Test scores appear separately. Missing, failed
+and non-finite pairs are excluded from gains and counted.
 
-## Tab 2: Browse Runs
-
-![Browse Runs](assets/ui-browse-runs-list.png)
-
-Select a completed run from the dropdown. The tab loads:
-
-- **Config & metadata** (accordion): `config.snapshot.yaml`, `env.json`,
-  `summary.json`, `manifest.json`, `files_index.json`.
-- **Filters**: dropdowns for `suite`, `status`, `trainer_id`, and `task_id`.
-  Changing any filter updates the results table and leaderboard instantly.
-
-![Results Table](assets/ui-results-table.png)
-
-- **results.csv (filtered)**: all job rows matching the current filters.
-- **leaderboard.csv**: best score per task, ranked.
-
-![Leaderboard](assets/ui-leaderboard.png)
-
-### TensorBoard
-
-A pre-built TensorBoard command is shown. Click **Start TensorBoard** to
-launch it in a background process; the status box shows the URL or the manual
-command if auto-launch fails.
-
-### Resume
-
-Select a run and click **Resume selected run** to re-execute failed or
-incomplete jobs using the original config snapshot. Check **Create new run_id**
-to write results into a fresh directory instead of resuming in-place.
-
----
-
-## Tab 3: Job Inspector
-
-![Job Inspector](assets/ui-job-inspector.png)
-
-Select a run, then click **Load job list** to populate the job dropdown.
-Selecting a job displays:
-
-| Panel | Source file | Content |
-|-------|------------|---------|
-| **job_meta.json** | `jobs/<id>/job_meta.json` | Task, trainer, seed, resolved kwargs |
-| **results.json** | `jobs/<id>/results.json` | Scores, status, timing, token usage |
-| **events.jsonl (head)** | `jobs/<id>/events.jsonl` | First 200 event lines (live progress) |
-| **stdout.log (tail)** | `jobs/<id>/stdout.log` | Last 200 lines of captured stdout |
-| **initial / best / final state** | `jobs/<id>/artifacts/*.yaml` | State snapshots in YAML |
-| **state_history.jsonl** | `jobs/<id>/artifacts/state_history.jsonl` | Full state evolution |
-| **tb_dir** | `jobs/<id>/tb/` | TensorBoard log directory for this job |
-
-![Job State Snapshots](assets/ui-job-state.png)
-
----
-
-## Following Live Progress (No Terminal Needed)
-
-You can follow a running experiment directly in the UI:
-
-1. Start the run in **Launch Run**. The **Run log** textbox shows the last action.
-2. Switch to **Job Inspector**, click **Load job list**, then select a job.
-3. Use **Refresh job** to see updated `events.jsonl` and `stdout.log` tails.
-
-This gives you live progress without leaving the UI.
+- **Spread over seeds** reports final changes and score uncertainty by configuration.
+- **Pareto fronts** compare the selected objectives within a task, split and evaluation settings. Mark the costs to minimize. Different token accounting scopes stay separate when tokens are an objective.
+- **Paired comparison** compares B against A on matching examples. For external data lacking example IDs, check the identity warning before interpreting a positional comparison.
 
 ## Where to find live logs (filesystem)
 
@@ -174,63 +143,109 @@ tail -f runs/<run_id>/jobs/<job_id>/events.jsonl
 
 ## Comparing architectures
 
-In *Launch Run*, tick **Architectures** next to the tasks and press **Check
-applicability**: a table shows, for every selected task, which generic
-architectures apply (`single_llm`, `harness`, `langgraph3`) and why the others
-do not. **Build config** then adds one task entry per applicable
+In the builder, open **Architectures and discovery** and press **Check
+applicability**. The table shows which generic architectures apply (`single_llm`, `harness`, `langgraph3`) and why the others
+do not. **Build configuration** then adds one task entry per applicable
 (task, architecture) pair and lists the skipped pairs as comments. The
-*Optimisation setup* tab offers the applicable ones under **Architectures
-(applicable)**. See [Generic architectures](architectures.md).
+*Optimisation setup* task list includes each configured architecture. See
+[Generic architectures](architectures.md).
 
 ---
 
-## Human in the loop: Optimisation setup and Human review tabs
+## Optimisation setup and Human review
 
-Two tabs, added with `register_ui_tab` by the process that owns the agent
-(see `notebooks/11_information_retrieval_with_HITL.ipynb`):
+1. Choose or build a config in **Launch Run**. In **Optimisation setup**, use
+   **List tasks** to pick a task and architecture, or go straight to **Load
+   targets** for the first task. Loading can fetch task data. Expand the table
+   to see descriptions and initial values. Tick the prompts, code or other
+   parameters the optimizer may change.
+2. For a benchmark, choose **Apply targets to draft**, then **Preview plan**
+   and **Run** in Launch Run. This copies the effective configuration into
+   the editor with `trainable_params` on that task across trainers and seeds.
+   The original file stays unchanged. Reload targets after editing the config.
+   Keep trainer-specific restrictions in the editor when variants differ.
+3. For an interactive training session, set the step, candidate and batch
+   counts and review policies, then choose **Start session**. It uses a fresh
+   agent, the displayed mode, provider, architecture and task scoring. A single
+   trainer can specify OptoPrime, OptoPrimeV2 or OPROv2 and optimizer options.
+   Otherwise live Ollama sessions default to OptoPrime for JSON proposals.
+   Other models use the task default. Benchmark trainers, seeds, timeouts,
+   Pareto selection and held-out evaluation apply in Launch Run.
+4. In **Human review**, answer feedback requests or enter a shortlisted
+   candidate index. You can also accept the draft. The default policies are
+   automatic. Selection requires at least two distinct, finite-scoring
+   candidates. Unanswered requests use their default after 15 minutes.
+   **Cancel session** releases a pending request and stops between calls.
+   Keep the same browser tab open while working.
+
+The training batch scores compare each proposal with the current parameters
+on the same examples. The current values are candidate zero. Check the chosen
+index and score to distinguish a gain from a tie or a discarded proposal.
+A local session writes `hitl/<session>/result.json` under the runs directory
+and appends requests and decisions to `decisions.jsonl` when review occurs.
+Use the [replay settings](config-reference.md) to compare recorded feedback
+across seeds. A benchmark never pauses to ask for a live choice.
+
+### Attach an existing notebook session
+
+Notebook 11 supplies its own agent, budget, scoring controls, sample output,
+callback and gate to the two built-in tabs. The first browser to load this
+private app owns the review. The notebook's **Show benchmark config** uses
+the attached gate's log path. Run the human session before replaying that log.
 
 ```python
-from trace_bench.ui import register_ui_tab, build_ui
-from trace_bench.ui.setup_tab import setup_tab_builder
-from trace_bench.ui.human_tab import gate_tab_builder
+from trace_bench.ui import build_ui
 
-register_ui_tab("Optimisation setup", setup_tab_builder(task_id, agent, metrics=[...], on_start=start))
-register_ui_tab("Human review", gate_tab_builder(gate))   # gate: trace_bench.hitl.HumanGate
-build_ui("runs").launch(prevent_thread_lock=True)
+demo = build_ui(
+    "runs",
+    session_setup=dict(task_id=task_id, param=agent, on_start=start),
+    review_gate=gate,
+)
+demo.launch(share=False, prevent_thread_lock=True)
 ```
 
-**Optimisation setup** writes one session config: (1) targets (the agent's
-trainable parameters), (2) scoring (scalar, or weighted / Pareto over the
-guide's metrics), (3) the feedback template, with a preview on a real output,
-(4) when a human gives feedback (`never`, `every_step`, `first_k`,
-`on_stagnation`, `low_score`), (5) when a human picks among candidates
-(`never`, `each_step`, `close_scores`, `final`). *Start session* calls your
-`on_start(session)` (e.g. `trace_bench.hitl_loop.run_session` in a thread);
-*Show benchmark config* exports a BenchRunner config with an automatic and a
-replayed-human variant.
-
-**Human review** lists the running session's requests: the machine feedback
-(draft) or the candidate shortlist, and sends your answer, the draft unchanged,
-or nothing (the request's default after the gate's timeout). Every decision is
-appended to the gate's `DecisionLog` (JSONL).
+Additional plugins can still use `register_ui_tab` or `extra_tabs`. A builder
+with the same title replaces that tab. Supply both builders when replacing
+the setup and review workflow. Disabling plugin discovery keeps all six
+built-in tabs. The student workshop owns its separate gate and budget.
 
 The tabs need Gradio >= 5.23 to launch (5.20 fails on the API schema of JSON
 components). Behind an HTTP proxy, add `127.0.0.1,localhost` to `NO_PROXY`.
 
 ---
 
-## Common workflows
+## Real local validation
 
-1. **Quick smoke test**: pick `configs/smoke.yaml` from the picker, set mode
-   to `stub`, press Run.
-2. **Build a custom config**: discover tasks/trainers, check the ones you want,
-   click **Build config**, tweak in the editor, then Run.
-3. **Compare trainers**: after a multi-trainer run, use the Browse Runs tab
-   filters to compare `trainer_id` values side by side.
-4. **Debug a failure**: open the Job Inspector, select the failed job, and
-   read `events.jsonl` and `stdout.log`.
+The opt-in matrix in `tests/test_live_ollama.py` runs one PrioritySearch
+step and one interactive step per case, each with a single proposal.
+Two additional cases exercise the local session's default optimizer. Provide a locally
+installed Ollama model tag. Use an isolated environment without credentials
+because LLM4AD candidates execute Python with the runner's normal permissions.
 
----
+```bash
+export TRACE_BENCH_LIVE_OLLAMA='your-installed-model:tag'
+export PYTHON_DOTENV_DISABLED=1
+python -m pytest -q -s tests/test_live_ollama.py
+```
+
+Ollama must be listening on loopback port 11434. Use the supported OpenTrace
+revision, cached HF datasets, the local RAG corpus (`TRACE_BENCH_RAG_DATA`),
+and a local DEA checkout (`DEA_REPO_ROOT`) with an available HF embedding model.
+The DEA demo redirects its generation endpoint to local Ollama only inside the
+test. The RAG case replays retrieval observations and uses one case per split.
+VeriBench allows heuristic scoring. Formal proof verification requires Lean.
+
+To include Terminal-Bench, set `TRACE_BENCH_HARBOR_TASK` to an absolute path
+to a trusted local Harbor task. The CLI on `PATH` must have compatible dependencies,
+import access to Trace-Bench, Docker and a Docker-visible pytest temporary directory.
+A separate Harbor environment can resolve conflicting LiteLLM requirements.
+
+The checks require a real response, a changed candidate and finite scores.
+The numeric, two-parameter sum, single-node Trace and convex checks require
+a retained gain. Other tasks can tie or reject a worse proposal. Some cases
+request structured JSON proposals from the model. A single example cannot
+establish model quality. These tests run outside the
+notebook 11 student lab and do not use its budget or reserved test documents.
 
 ## Related
 

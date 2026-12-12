@@ -60,7 +60,8 @@ def test_discover_tasks_for_ui_no_preselection(monkeypatch):
 
     class _FakeGr:
         @staticmethod
-        def CheckboxGroup(**kwargs):
+        def Dropdown(**kwargs: object) -> dict[str, object]:
+            """Represent the searchable task control without Gradio."""
             return kwargs
 
     monkeypatch.setattr(app_mod, "_import_gradio", lambda: _FakeGr)

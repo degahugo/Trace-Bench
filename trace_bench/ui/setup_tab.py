@@ -10,12 +10,8 @@ The tab writes one *session config* (a plain dict), usable two ways:
   automatic variant and, given a recorded decision log, a variant that
   replays the human's answers, so both run over the same seeds and trainers.
 
-Usage::
-
-    from trace_bench.ui import register_ui_tab, launch_ui
-    from trace_bench.ui.setup_tab import setup_tab_builder
-    register_ui_tab("Optimisation setup", setup_tab_builder("internal:my_task", on_start=start))
-    launch_ui("runs")
+The standard application binds both tabs automatically. Pass session_setup
+and review_gate to build_ui to attach a notebook-owned optimisation loop.
 
 Pure helpers (``task_parameters``, ``bench_config``, ``preview_feedback``)
 are tested without Gradio.
@@ -79,6 +75,33 @@ def preview_feedback(template: str, sample: Optional[Dict[str, Any]]) -> str:
     return render_feedback(template, max_field_chars=600, **fields)
 
 
+def search_parameters(session: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
+    """Apply supported search budgets without overriding explicit trainer settings."""
+    trainer_params = dict(session.get("trainer_params") or {})
+    seeds = session.get("seeds", [1])
+    if not seeds or any(type(seed) is not int for seed in seeds) or len(set(seeds)) != len(seeds):
+        raise ValueError("Seeds must be a non-empty list of distinct integers")
+    for key in ("steps", "candidates", "proposals", "batch_size"):
+        if key in session and (type(session[key]) is not int or session[key] < 1):
+            raise ValueError(f"{key} must be a positive integer")
+    for name in session.get("trainers") or []:
+        controls = {}
+        if name == "PrioritySearch":
+            controls = {"steps": ("num_steps", "ps_steps"), "candidates": ("num_candidates", "ps_candidates"),
+                        "proposals": ("num_proposals", "ps_proposals"), "batch_size": ("batch_size", "train_batch_size")}
+        elif name == "OptimizeAnythingTrainer":
+            controls = {"steps": ("max_steps",), "batch_size": ("reflection_minibatch_size",)}
+        elif name in {"GEPA-Base", "GEPA-Beam", "GEPA-UCB"}:
+            controls = {"steps": ("num_iters" if name == "GEPA-Base" else "num_search_iterations", "gepa_iters"),
+                        "batch_size": ("train_batch_size", "gepa_train_bs")}
+        params = dict(trainer_params.get(name, {}))
+        for key, aliases in controls.items():
+            if key in session and not any(alias in params for alias in aliases):
+                params[aliases[0]] = session[key]
+        trainer_params[name] = params
+    return trainer_params
+
+
 def bench_config(session: Dict[str, Any], replay: Optional[str] = None, match: Optional[str] = None,
                  runs_dir: str = "runs") -> Dict[str, Any]:
     """BenchRunner config for a session: an automatic variant, plus a replayed-human variant if ``replay``."""
@@ -110,28 +133,8 @@ def bench_config(session: Dict[str, Any], replay: Optional[str] = None, match: O
     hf = session.get("human_feedback") or {}
     if replay and hf.get("policy", "never") != "never":
         variants.append({**base, "human_feedback": {**hf, "replay": replay, **({"match": match} if match else {})}})
-    trainer_params = dict(session.get("trainer_params") or {})
+    trainer_params = search_parameters(session)
     seeds = session.get("seeds", [1])
-    if not seeds or any(type(seed) is not int for seed in seeds) or len(set(seeds)) != len(seeds):
-        raise ValueError("Seeds must be a non-empty list of distinct integers")
-    for key in ("steps", "candidates", "batch_size"):
-        if key in session and (type(session[key]) is not int or session[key] < 1):
-            raise ValueError(f"{key} must be a positive integer")
-    for name in session.get("trainers") or []:
-        controls = {}
-        if name == "PrioritySearch":
-            controls = {"steps": ("num_steps", "ps_steps"), "candidates": ("num_candidates", "ps_candidates"),
-                        "batch_size": ("batch_size", "train_batch_size")}
-        elif name == "OptimizeAnythingTrainer":
-            controls = {"steps": ("max_steps",), "batch_size": ("reflection_minibatch_size",)}
-        elif name in {"GEPA-Base", "GEPA-Beam", "GEPA-UCB"}:
-            controls = {"steps": ("num_iters" if name == "GEPA-Base" else "num_search_iterations", "gepa_iters"),
-                        "batch_size": ("train_batch_size", "gepa_train_bs")}
-        params = dict(trainer_params.get(name, {}))
-        for key, aliases in controls.items():
-            if key in session and not any(alias in params for alias in aliases):
-                params[aliases[0]] = session[key]
-        trainer_params[name] = params
     return {
         "runs_dir": runs_dir,
         "mode": session.get("mode", "stub"),
@@ -141,6 +144,27 @@ def bench_config(session: Dict[str, Any], replay: Optional[str] = None, match: O
         "trainers": [{"id": t, "params_variants": [{**trainer_params.get(t, {}), **v} for v in variants]}
                      for t in session.get("trainers") or []],
     }
+
+
+def review_controls(gr: Any, state: Dict[str, Any], sample: Optional[Dict[str, Any]] = None) -> list[Any]:
+    """Build the same feedback and selection controls in both versions of setup."""
+    preset = gr.Dropdown(list(PRESET_TEMPLATES), value="raw", label="3. Feedback template preset")
+    template = gr.Textbox(PRESET_TEMPLATES.get(state["feedback_template"], state["feedback_template"]),
+                          lines=3, label="Feedback template (fields: {feedback} {score} {task} {response} ...)")
+    preview = gr.Textbox(preview_feedback(state["feedback_template"], sample), lines=6,
+                         label="Feedback the optimiser will read (sample)", visible=sample is not None)
+    fb_mode = gr.Radio(list(_FEEDBACK_MODES), value=state["human_feedback"]["policy"],
+                       label="4. When a human gives feedback")
+    fb_k = gr.Number(state["human_feedback"]["k"], precision=0, label="k (first_k steps)")
+    sel_mode = gr.Radio(list(_SELECTION_MODES), value=state["human_selection"]["policy"],
+                        label="5. When a human picks among candidates")
+    with gr.Row():
+        sel_top = gr.Number(state["human_selection"]["top_k"], precision=0, label="shortlist size")
+        sel_margin = gr.Number(state["human_selection"]["margin"], label="close-score margin")
+    preset.change(lambda p: PRESET_TEMPLATES.get(p, p), inputs=[preset], outputs=[template])
+    if sample is not None:
+        template.change(lambda t: preview_feedback(t, sample), inputs=[template], outputs=[preview])
+    return [template, fb_mode, fb_k, sel_mode, sel_top, sel_margin]
 
 
 def setup_tab_builder(
@@ -154,6 +178,7 @@ def setup_tab_builder(
     replay: Optional[str] = None,
     session: Optional[Dict[str, Any]] = None,
     architectures: Optional[Dict[str, Any]] = None,
+    owner_state: Any = None,
 ) -> Callable[[Any, Any], None]:
     """Return a ``register_ui_tab`` builder. ``param`` lists the targets (default: load ``task_id``).
 
@@ -189,19 +214,7 @@ def setup_tab_builder(
                 minimize = gr.CheckboxGroup(list(metrics), value=state["objective"]["minimize"],
                                             label="Metrics to minimise")
             with gr.Column():
-                preset = gr.Dropdown(list(PRESET_TEMPLATES), value="raw", label="3. Feedback template preset")
-                template = gr.Textbox(PRESET_TEMPLATES.get(state["feedback_template"], state["feedback_template"]),
-                                      lines=3, label="Feedback template (fields: {feedback} {score} {task} {response} ...)")
-                preview = gr.Textbox(preview_feedback(state["feedback_template"], sample), lines=6,
-                                     label="Feedback the optimiser will read (sample)")
-                fb_mode = gr.Radio(list(_FEEDBACK_MODES), value=state["human_feedback"]["policy"],
-                                   label="4. When a human gives feedback")
-                fb_k = gr.Number(state["human_feedback"]["k"], precision=0, label="k (first_k steps)")
-                sel_mode = gr.Radio(list(_SELECTION_MODES), value=state["human_selection"]["policy"],
-                                    label="5. When a human picks among candidates")
-                with gr.Row():
-                    sel_top = gr.Number(state["human_selection"]["top_k"], precision=0, label="shortlist size")
-                    sel_margin = gr.Number(state["human_selection"]["margin"], label="close-score margin")
+                review = review_controls(gr, state, sample)
         with gr.Row():
             arch_box = gr.CheckboxGroup(arch_choices, value=[a for a in state["architectures"] if a in arch_choices],
                                         label="Architectures (applicable)")
@@ -224,7 +237,7 @@ def setup_tab_builder(
             session_json = gr.JSON(value=state, label="Session config")
         yaml_box = gr.Code(language="yaml", label="Benchmark config (BenchRunner)")
 
-        inputs = [targets, mode, weights, minimize, template, fb_mode, fb_k, sel_mode, sel_top, sel_margin,
+        inputs = [targets, mode, weights, minimize, *review,
                   trainer_box, seeds, steps, cands, batch, arch_box]
 
         def collect(tg: list, md: str, w: str, mn: list, tpl: str, fm: str, fk: int, sm: str, st: int,
@@ -241,7 +254,7 @@ def setup_tab_builder(
                     raise ValueError("Steps, candidates and batch size must be positive integers")
             except (TypeError, ValueError) as exc:
                 raise gr.Error(f"Invalid optimisation settings. {exc}") from exc
-            state.update({
+            return {**state,
                 "targets": list(tg or []), "feedback_template": tpl or "raw",
                 "objective": {"mode": md, "weights": w, "minimize": list(mn or [])},
                 "human_feedback": {**state["human_feedback"], "policy": fm, "k": int(fk or 0)},
@@ -249,11 +262,8 @@ def setup_tab_builder(
                 "trainers": list(tr or []), "steps": stp, "candidates": cd, "batch_size": bs,
                 "architectures": list(ar or []) or ["native"],
                 "seeds": parsed_seeds,
-            })
-            return dict(state)
+            }
 
-        preset.change(lambda p: PRESET_TEMPLATES.get(p, p), inputs=[preset], outputs=[template])
-        template.change(lambda t: preview_feedback(t, sample), inputs=[template], outputs=[preview])
         for comp in inputs:
             comp.change(collect, inputs=inputs, outputs=[session_json])
 
@@ -270,12 +280,17 @@ def setup_tab_builder(
 
         export.click(_export, inputs=inputs, outputs=[session_json, yaml_box])
 
-        def _start(*vals):
+        def _start(*vals: Any) -> str:
+            """Only the browser bound to the embedded gate may start the attached runner."""
+            if owner_state is not None:
+                owner, *vals = vals
+                if not owner.bound:
+                    return "This notebook is already connected to another browser."
             s = collect(*vals)
             if not s["targets"]:
                 return "Select at least one target."
             return on_start(dict(s)) if on_start else "No session runner attached."
 
-        start.click(_start, inputs=inputs, outputs=[status])
+        start.click(_start, inputs=[owner_state, *inputs] if owner_state is not None else inputs, outputs=[status])
 
     return build

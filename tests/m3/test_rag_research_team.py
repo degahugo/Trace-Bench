@@ -198,3 +198,29 @@ def test_openrouter_reasoning_is_scoped_to_the_client(monkeypatch: pytest.Monkey
     assert with_openrouter_reasoning(agent, "local/model", "none") is agent
     with pytest.raises(ValueError, match="effort"):
         with_openrouter_reasoning(agent, DEFAULT_OPENROUTER_MODEL, "unknown")
+
+@pytest.mark.parametrize("include", [False, True])
+def test_registry_respects_rag_test_opt_in(include: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Only opt-in RAG evaluations may ask the runner to score held-out examples."""
+    from trace_bench import registry
+    from trace_bench.examples import rag_research_team as rag
+
+    monkeypatch.setattr(rag, "load_corpus", lambda _: _FakeCorpus())
+    bundle = registry.load_task_bundle("internal:rag_research_team", tmp_path, {"include_test": include})
+    assert bundle["validate_dataset"]["inputs"]
+    if include:
+        assert len(bundle["test_dataset"]["inputs"]) == 6
+    else:
+        assert bundle.get("test_dataset") is None
+        assert rag.build_trace_problem()["test_dataset"] == {"inputs": [], "infos": []}
+
+
+@pytest.mark.parametrize("flag", ["false", 1, None])
+def test_rag_test_requires_boolean(flag: object, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A truthy string or a malformed flag must not unseal the test split."""
+    from trace_bench import registry
+    from trace_bench.examples import rag_research_team as rag
+
+    monkeypatch.setattr(rag, "load_corpus", lambda _: _FakeCorpus())
+    with pytest.raises(ValueError, match="include_test"):
+        registry.load_task_bundle("internal:rag_research_team", tmp_path, {"include_test": flag})

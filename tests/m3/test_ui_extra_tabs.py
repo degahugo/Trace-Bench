@@ -1,6 +1,8 @@
 """Extra-tab plugin API of the Gradio UI (register_ui_tab / build_ui)."""
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 import trace_bench.ui.app as app_mod
@@ -64,7 +66,7 @@ def test_build_ui_adds_tabs_after_builtins(tmp_path):
     demo = build_ui(str(tmp_path), tasks_root=str(tmp_path), extra_tabs=[("Passed", one_arg)])
     labels = _tab_labels(demo)
     assert labels[:4] == ["Launch Run", "Browse Runs", "Job Inspector", "Compare"]
-    assert labels[4:] == ["Registered", "Passed"]
+    assert labels[4:] == ["Optimisation setup", "Human review", "Registered", "Passed"]
     assert seen["ctx"].runs_dir == str(tmp_path)
     assert seen["ctx"].tasks_root == str(tmp_path)
     assert demo.trace_bench_failed_tabs == []
@@ -102,6 +104,21 @@ def test_build_ui_without_gradio_returns_none(monkeypatch):
     assert app_mod.launch_ui("runs") == 1
 
 
-def test_builtin_tabs_unchanged_without_extras(tmp_path):
-    demo = build_ui(str(tmp_path))
-    assert _tab_labels(demo) == ["Launch Run", "Browse Runs", "Job Inspector", "Compare"]
+@pytest.mark.parametrize("discovery", [True, False])
+def test_standard_tabs_are_lazy(tmp_path: Path, discovery: bool, monkeypatch: pytest.MonkeyPatch) -> None:
+    """No registration, inference or task loading is required to build the standard application."""
+    from unittest.mock import Mock
+
+    load = Mock(side_effect=AssertionError("Premature dataset load"))
+    monkeypatch.setattr("trace_bench.registry.load_task_bundle", load)
+    demo = build_ui(str(tmp_path), include_registered_tabs=discovery)
+    assert _tab_labels(demo) == ["Launch Run", "Browse Runs", "Job Inspector", "Compare",
+                                 "Optimisation setup", "Human review"]
+    assert demo.trace_bench_failed_tabs == []
+    load.assert_not_called()
+    # Gradio duplicates a tab in the browser when a hidden state is a direct sibling of tab items.
+    kinds = {c["id"]: c["type"] for c in demo.config["components"]}
+    layout = next(item for item in demo.config["layout"]["children"] if kinds[item["id"]] == "tabs")
+    assert all(kinds[child["id"]] in {"tabitem", "tab"} for child in layout["children"])
+    buttons = [c["props"]["value"] for c in demo.config["components"] if c["type"] == "button"]
+    assert {"Load targets", "Apply targets to draft", "Start session", "Cancel session"} <= set(buttons)

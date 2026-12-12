@@ -241,13 +241,14 @@ def expand_special_tasks(tasks: List[Any], tasks_root: str | Path) -> List[Any]:
     for task in tasks:
         task_id = _normalize_task_id(task.id)
         eval_kwargs = dict(task.eval_kwargs or {})
+        targets = getattr(task, "trainable_params", None)
         if task_id == "veribench:all":
             specs = discover_veribench()
             task_ids = [spec.id for spec in specs if spec.id != _VERIBENCH_PLACEHOLDER]
             if not task_ids:
                 task_ids = [_VERIBENCH_PLACEHOLDER]
             for task_key in task_ids:
-                expanded.append(TaskConfig(id=task_key, eval_kwargs=dict(eval_kwargs)))
+                expanded.append(TaskConfig(id=task_key, eval_kwargs=dict(eval_kwargs), trainable_params=targets))
             continue
         # Expand hf:<id> (no subtask) if the YAML entry defines subtasks.
         if task_id.startswith("hf:") and "/" not in task_id:
@@ -255,14 +256,14 @@ def expand_special_tasks(tasks: List[Any], tasks_root: str | Path) -> List[Any]:
             subtask_ids = _hf_subtask_ids(base_id)
             if subtask_ids:
                 for sub_id in subtask_ids:
-                    expanded.append(TaskConfig(id=sub_id, eval_kwargs=dict(eval_kwargs)))
+                    expanded.append(TaskConfig(id=sub_id, eval_kwargs=dict(eval_kwargs), trainable_params=targets))
                 continue
-        expanded.append(TaskConfig(id=task_id, eval_kwargs=eval_kwargs))
+        expanded.append(TaskConfig(id=task_id, eval_kwargs=eval_kwargs, trainable_params=targets))
 
     deduped: List[TaskConfig] = []
     seen = set()
     for task in expanded:
-        key = (task.id, json.dumps(task.eval_kwargs or {}, sort_keys=True))
+        key = (task.id, json.dumps(task.eval_kwargs or {}, sort_keys=True), tuple(task.trainable_params or ()))
         if key in seen:
             continue
         seen.add(key)
@@ -579,7 +580,12 @@ def _load_native_bundle(task_id: str, tasks_root: str | Path, eval_kwargs: Optio
             if key in merged_kwargs and merged_kwargs[key] != value:
                 raise ValueError(f"eval_kwargs.{key} conflicts with the selected HF task")
             merged_kwargs[key] = value
+    if task_id == "internal:rag_research_team" and type(merged_kwargs.get("include_test", False)) is not bool:
+        raise ValueError("include_test must be a boolean")
     bundle = mod.build_trace_problem(**merged_kwargs)
+    if task_id == "internal:rag_research_team" and not merged_kwargs.get("include_test"):
+        # The notebook exposes a sealed placeholder. The runner scores every supplied test split.
+        bundle.pop("test_dataset", None)
     required = {"param", "guide", "train_dataset", "optimizer_kwargs", "metadata"}
     missing = required - set(bundle.keys())
     if missing:

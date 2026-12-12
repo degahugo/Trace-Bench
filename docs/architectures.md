@@ -29,9 +29,8 @@ architecture apart (`variant` includes `task.architecture=...`).
 ## When does an architecture apply?
 
 `trace_bench.architectures.applicable_architectures(bundle)` answers for each
-name, with the reason when it does not apply. The UI shows the same answers
-(*Launch Run* → **Check applicability**; *Optimisation setup* → **Architectures
-(applicable)**).
+name, with the reason when it does not apply. Use **Check applicability** in *Launch Run*. After building the configuration,
+select the task and architecture in *Optimisation setup* to see that agent’s targets.
 
 1. **Declared**: the task sets `bundle["task_contract"]`, a `TaskContract`, or a
    string giving the reason why only its native agent applies.

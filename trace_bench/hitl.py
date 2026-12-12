@@ -354,11 +354,17 @@ class HumanGate:
 
     def respond(self, request_id: str, answer: Any) -> bool:
         with self._cond:
-            if request_id not in self._pending or request_id in self._answers:
+            if self._closed or request_id not in self._pending or request_id in self._answers:
                 return False
             self._answers[request_id] = answer
             self._cond.notify_all()
             return True
+
+    @property
+    def closed(self) -> bool:
+        """Whether the session owner has cancelled outstanding and future requests."""
+        with self._cond:
+            return self._closed
 
     def close(self) -> None:
         """Release every waiting request with its default."""

@@ -59,9 +59,8 @@ class DemoUI:
     def __init__(self, runs_dir: Path, mode: str, port: int) -> None:
         from trace_bench.examples.rag_research_team import build_trace_problem
         from trace_bench.hitl import DecisionLog, HumanGate
-        from trace_bench.ui import build_ui, register_ui_tab
-        from trace_bench.ui.human_tab import gate_tab_builder
-        from trace_bench.ui.setup_tab import default_session, setup_tab_builder, task_parameters
+        from trace_bench.ui import build_ui
+        from trace_bench.ui.setup_tab import default_session, task_parameters
 
         self.runs_dir, self.mode = runs_dir, mode
         self.build = lambda: self._bundle(build_trace_problem(agent_model=os.getenv("TB_AGENT_MODEL") or None))
@@ -88,12 +87,12 @@ class DemoUI:
                                   "weights": {"supported_coverage": 1.0, "citation_validity": 0.5, "words": 0.002}})
         if compact:
             session.update(trainers=["PrioritySearch", "NoOpTrainer"], seeds=[1])
-        register_ui_tab("Optimisation setup", setup_tab_builder(
-            "internal:rag_research_team", team, metrics=["supported_coverage", "citation_validity", "words"],
-            sample=sample, on_start=self.start, session=session,
-            replay=str(runs_dir / "hitl" / "human_decisions.jsonl")))
-        register_ui_tab("Human review", gate_tab_builder(self.gate, poll_seconds=1.0))
-        self.demo = build_ui(str(runs_dir))
+        self.demo = build_ui(
+            str(runs_dir), review_gate=self.gate, poll_seconds=1.0,
+            session_setup=dict(task_id="internal:rag_research_team", param=team, sample=sample,
+                               metrics=["supported_coverage", "citation_validity", "words"],
+                               on_start=self.start, session=session),
+        )
         self.demo.launch(server_name="127.0.0.1", server_port=port, prevent_thread_lock=True, quiet=True,
                          show_api=False)
         self.url = f"http://127.0.0.1:{port}/"
@@ -294,10 +293,11 @@ class Driver:
                      f"{r['usage']['team_run']['calls']} team runs, {r['decisions']['requests']} human decisions.", 4.0)
         self.tab("Compare")
         self.caption("Compare tab: validation scores from the notebook benchmark.", 0.5)
-        runs = self.panel().get_by_label("Run", exact=True)
+        self.page.get_by_role("button", name="Refresh runs", exact=True).click()
+        runs = self.page.get_by_label("Run for Browse, Inspector and Compare", exact=True)
         runs.fill(self.bench_run)
         self.page.get_by_role("option").filter(has_text=self.bench_run).click()
-        self.panel().get_by_text("NoOpTrainer", exact=True).first.wait_for()
+        self.panel().locator(".tb-gain").get_by_text("NoOpTrainer").first.wait_for()
         self.wait(2.5)
         self.caption("Benchmark results by trainer and variant: validation scores, gain and elapsed time.", 5.0)
         self.scroll(450)

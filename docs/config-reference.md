@@ -84,6 +84,23 @@ If you want a stable identifier, set `run_id` explicitly in the config.
 Each task entry requires an `id` (or `key`/`task` as aliases). An optional
 `eval_kwargs` dict is merged on top of the global `eval_kwargs`.
 
+To restrict one task across all trainers and seeds, add a non-empty list of
+distinct `trainable_params` beside its `id`. The selection is part of the job
+identity and is preserved on resume. For example, the following configuration
+optimizes only the writer on the first task and leaves the second unrestricted.
+
+```yaml
+tasks:
+  - id: internal:rag_research_team
+    trainable_params: [writer_prompt]
+  - id: internal:numeric_param
+```
+
+Use either task-level targets or trainer-variant `trainable_params` and
+`frozen_params` in a run. Mixing the two is rejected. **Load targets** in
+the UI shows stable names, including `__code` for generated code nodes and
+indexed names such as `float[1]` for repeated parameters.
+
 `eval_kwargs.architecture` (`native` by default, or `single_llm`, `harness`,
 `langgraph3`) keeps the task's data and guide and replaces its agent by a
 generic architecture, where the task allows it; the task never receives this

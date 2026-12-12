@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from threading import RLock
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
 import inspect
 import json
 import os
@@ -13,8 +15,9 @@ import shlex
 import math
 
 from trace_bench.llm import DEFAULT_OPENROUTER_MODEL
-from trace_bench.config import RunConfig, load_config, default_timeout
+from trace_bench.config import RunConfig, load_config, default_timeout, parse_config_text
 from trace_bench.artifacts import reject_inline_credentials
+from trace_bench.matrix import expand_matrix
 from trace_bench.results import LEADERBOARD_COLUMNS, RESULT_COLUMNS
 from trace_bench.runner import BenchRunner
 from trace_bench.ui.discovery import (
@@ -22,6 +25,7 @@ from trace_bench.ui.discovery import (
     filter_results_rows,
     load_job_details,
     load_run_summary,
+    run_choices,
 )
 
 
@@ -215,25 +219,33 @@ def _colab_secret(name: str) -> str:
 
 def _provider_defaults(provider: str, current_base: str = "", current_model: str = "") -> Tuple[str, str, str]:
     provider = (provider or "custom").lower()
+    model = os.environ.get("TRACE_LITELLM_MODEL", "")
+    route, _, _ = model.partition("/")
+    if route == "ollama_chat":
+        route = "ollama"
+    if provider != "custom" and route in {"openai", "openrouter", "ollama"} and route != provider:
+        model = ""
+    if provider == "ollama":
+        return "http://127.0.0.1:11434", "", model if model.startswith(("ollama/", "ollama_chat/")) else ""
     if provider == "openai":
         base = "https://api.openai.com/v1"
         key = os.environ.get("OPENAI_API_KEY", "") or _colab_secret("OPENAI_API_KEY")
-        model = os.environ.get("TRACE_LITELLM_MODEL", "") or "gpt-4o-mini"
-        return base, key, model
+        return base, key, model or "gpt-4o-mini"
     if provider == "openrouter":
         base = "https://openrouter.ai/api/v1"
         key = os.environ.get("OPENROUTER_API_KEY", "") or _colab_secret("OPENROUTER_API_KEY")
-        model = os.environ.get("TRACE_LITELLM_MODEL", "") or DEFAULT_OPENROUTER_MODEL
-        return base, key, model
+        return base, key, model or DEFAULT_OPENROUTER_MODEL
     return (
         current_base or os.environ.get("OPENAI_BASE_URL", ""),
         "",
-        current_model or os.environ.get("TRACE_LITELLM_MODEL", ""),
+        current_model or model,
     )
 
 
 def _provider_model_hint(provider: str) -> Tuple[str, str]:
     provider = (provider or "custom").lower()
+    if provider == "ollama":
+        return "ollama_chat/model:tag", "Use an installed model with the `ollama_chat/` prefix. No key required."
     if provider == "openai":
         return "gpt-4o-mini", "Examples: `gpt-4o-mini`, `gpt-4.1`"
     if provider == "openrouter":
@@ -297,14 +309,21 @@ def _normalize_logger_override(raw: str | None) -> Optional[str]:
     return None
 
 
-def _load_uploaded_config_to_editor(uploaded) -> str:
+def _config_file_text(file: Any) -> str:
+    """Read either a picker path or a Gradio file object."""
+    return Path(file if isinstance(file, (str, Path)) else file.name).read_text(encoding="utf-8")
+
+
+def _load_uploaded_config_to_editor(uploaded: Any) -> str:
+    """Check configuration files before returning their contents to a browser."""
     if uploaded is None:
         return ""
-    path = getattr(uploaded, "name", None) or str(uploaded)
     try:
-        return Path(path).read_text(encoding="utf-8")
-    except Exception as exc:
-        return f"# Error reading uploaded config: {exc}"
+        text = _config_file_text(uploaded)
+        reject_inline_credentials(parse_config_text(text))
+        return text
+    except (ValueError, OSError, TypeError):
+        return "# Check file access and YAML syntax. Use environment references for credentials."
 
 
 def _apply_overrides(
@@ -312,7 +331,7 @@ def _apply_overrides(
     mode: str,
     max_workers: int,
     resume: str,
-    job_timeout: Optional[float],
+    job_timeout: Optional[float | str],
     force: bool,
     logger_override: str | None = None,
 ) -> Tuple[RunConfig, bool]:
@@ -329,6 +348,8 @@ def _apply_overrides(
         cfg.resume = resume
     if validated_timeout is not None:
         cfg.job_timeout = float(validated_timeout)
+    elif cfg.job_timeout is None:
+        cfg.job_timeout = default_timeout(cfg.mode)
     override = _normalize_logger_override(logger_override)
     if override is not None:
         for trainer in cfg.trainers:
@@ -379,6 +400,8 @@ def _save_config(editor_text: str, save_path: str) -> str:
 def _validate_non_negative(name: str, value: Any) -> Optional[float]:
     if value is None or value == "":
         return None
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be a number")
     numeric = float(value)
     if not math.isfinite(numeric) or numeric < 0:
         raise ValueError(f"{name} must be >= 0")
@@ -448,24 +471,26 @@ def _discover_trainers_safe() -> str:
         return f"Error discovering trainers: {exc}"
 
 
-def _discover_tasks_for_ui(tasks_root: str, bench: str):
-    """Return (log_text, checkbox update) for task discovery."""
+def _discover_tasks_for_ui(
+    tasks_root: str, bench: str, selected: Optional[List[str]] = None,
+) -> Tuple[str, Any]:
+    """Filter the catalog without dropping tasks already chosen from other suites."""
     gr = _import_gradio()
     if gr is None:
         return "Gradio unavailable", None
+    from trace_bench.registry import discover_tasks
+
+    selected = selected or []
     try:
-        from trace_bench.registry import discover_tasks
-
-        specs = discover_tasks(tasks_root, bench or None)
-        ids = [s.id for s in specs]
-        lines = [f"{s.id}  ({s.suite})" for s in specs]
-        return "\n".join(lines), gr.CheckboxGroup(choices=ids, value=[])
+        ids = [s.id for s in discover_tasks(tasks_root, bench or None)]
+        log = f"{len(ids)} tasks in this filter. Prior selections stay available."
     except Exception as exc:
-        return f"Error discovering tasks: {exc}", gr.CheckboxGroup(choices=[], value=[])
+        ids, log = [], f"Task discovery failed ({type(exc).__name__}). Check the task root and dependencies."
+    return log, gr.Dropdown(choices=list(dict.fromkeys(selected + ids)), value=selected, multiselect=True)
 
 
-def _discover_trainers_for_ui():
-    """Return (log_text, checkbox update) for trainer discovery."""
+def _discover_trainers_for_ui(selected: Optional[List[str]] = None) -> Tuple[str, Any]:
+    """Offer installed trainers and explain unavailable backends."""
     gr = _import_gradio()
     if gr is None:
         return "Gradio unavailable", None
@@ -474,18 +499,11 @@ def _discover_trainers_for_ui():
 
         specs = discover_trainers()
         ids = [s.id for s in specs if s.available]
-        lines = [f"{s.id}  ({'available' if s.available else 'unavailable'})" for s in specs]
-        return "\n".join(lines), gr.CheckboxGroup(choices=ids, value=[])
+        lines = [f"{s.id}  ({'available' if s.available else 'stub only' if s.stub_only else 'unavailable'})"
+                 for s in specs]
+        return "\n".join(lines), gr.CheckboxGroup(choices=ids, value=[s for s in selected or [] if s in ids])
     except Exception as exc:
-        return f"Error discovering trainers: {exc}", gr.CheckboxGroup(choices=[], value=[])
-
-
-def _default_params_for_trainer(trainer_id: str) -> Dict[str, Any]:
-    if trainer_id == "PrioritySearch":
-        return {"ps_steps": 1, "ps_batches": 1, "ps_candidates": 2, "ps_proposals": 2}
-    if trainer_id.startswith("GEPA"):
-        return {"gepa_iters": 1, "gepa_train_bs": 2}
-    return {}
+        return f"Trainer discovery failed ({type(exc).__name__})", gr.CheckboxGroup(choices=[], value=[])
 
 
 def _architecture_names() -> List[str]:
@@ -494,79 +512,134 @@ def _architecture_names() -> List[str]:
     return architecture_names()
 
 
-def _architecture_table(selected_tasks: List[str]) -> str:
+def _architecture_table(
+    selected_tasks: List[str], tasks_root: str = "", num_train: str = "", num_validate: str = "", num_test: str = "",
+) -> str:
     """Which generic architectures apply to the selected tasks, and why not (trace_bench.architectures)."""
     if not selected_tasks:
         return "Select tasks first."
     import trace_bench.architectures as arch
 
-    root = _default_tasks_root()
-    return arch.applicability_markdown({t: arch.task_applicability(t, root) for t in selected_tasks})
+    root = tasks_root or _default_tasks_root()
+    try:
+        counts = _sample_counts(selected_tasks, num_train, num_validate, num_test)
+    except ValueError as exc:
+        return str(exc)
+    return arch.applicability_markdown({
+        t: arch.task_applicability(t, root, counts if t.startswith(("hf:", "dea:")) else {}) for t in selected_tasks
+    })
 
 
-def _compose_editor_config(mode: str, selected_tasks: List[str], selected_trainers: List[str], provider: str, api_base: str, model_name: str, verbose: bool, architectures: Optional[List[str]] = None) -> str:
-    if not selected_tasks:
-        return "# Select at least one task first."
-    if not selected_trainers:
-        return "# Select at least one trainer first."
-    header, tasks = "", [{"id": t} for t in selected_tasks]
+def _model_options(provider: str, api_base: str, model_name: str) -> Dict[str, str]:
+    """Serialize endpoint and model choices without credentials."""
+    base, _, default_model = _provider_defaults(provider, api_base, model_name)
+    model = (model_name or "").strip() or default_model
+    if provider == "ollama" and not model.startswith(("ollama_chat/", "ollama/")):
+        raise ValueError("Choose an installed Ollama model with the ollama_chat/ prefix.")
+    options = {"provider": provider, "base_url": (api_base or "").strip() or base, "model": model}
+    if provider != "ollama":
+        options["api_key_env"] = "OPENROUTER_API_KEY" if provider == "openrouter" else "OPENAI_API_KEY"
+    return options
+
+
+def _sample_counts(
+    tasks: List[str], num_train: str, num_validate: str, num_test: str,
+) -> Dict[str, int]:
+    """Blank fields inherit dataset defaults. An explicit test count of zero disables testing."""
+    counts = {}
+    for key, raw in (("num_train", num_train), ("num_validate", num_validate), ("num_test", num_test)):
+        if raw is None or not str(raw).strip():
+            continue
+        minimum = int(key == "num_train" or (key == "num_validate" and any(t.startswith("dea:") for t in tasks)))
+        if not str(raw).strip().isdecimal() or int(raw) < minimum:
+            raise ValueError(f"{key} must be an integer >= {minimum}")
+        counts[key] = int(raw)
+    if counts and not any(t.startswith(("hf:", "dea:")) for t in tasks):
+        raise ValueError("Split sizes apply to HF and DEA tasks only.")
+    return counts
+
+
+def _compose_editor_config(
+    mode: str, selected_tasks: List[str], selected_trainers: List[str], provider: str, api_base: str,
+    model_name: str, verbose: bool, architectures: Optional[List[str]] = None, tasks_root: str = "",
+    seeds: str = "123", steps: int = 1, candidates: int = 2, proposals: int = 2,
+    batch_size: str = "", num_train: str = "", num_validate: str = "", num_test: str = "",
+) -> str:
+    """Build a reproducible draft, preserving native task defaults and trainer-specific budgets."""
+    from trace_bench.ui.setup_tab import search_parameters
+
+    if not selected_tasks or not selected_trainers:
+        raise ValueError("Select at least one task and trainer.")
+    settings = {"trainers": selected_trainers, "steps": steps, "candidates": candidates, "proposals": proposals}
+    try:
+        settings["seeds"] = [int(s) for s in seeds.split(",")]
+        if batch_size is not None and str(batch_size).strip():
+            settings["batch_size"] = int(str(batch_size))
+    except (AttributeError, ValueError) as exc:
+        raise ValueError("Enter comma-separated integer seeds and an optional integer batch size.") from exc
+    params = search_parameters(settings)
+    counts = _sample_counts(selected_tasks, num_train, num_validate, num_test)
+    tasks = [{"id": t, **({"eval_kwargs": counts.copy()} if counts and t.startswith(("hf:", "dea:")) else {})}
+             for t in selected_tasks]
+    header = ""
     if architectures and list(architectures) != ["native"]:
         import trace_bench.architectures as arch
 
-        root = _default_tasks_root()
-        tasks, skipped = arch.expand_task_entries(selected_tasks, architectures,
-                                                  lambda t: arch.task_applicability(t, root))
-        header = "".join(f"# not applicable: {t} / {a}: {why}\n" for t, a, why in skipped)
-    base, _key, default_model = _provider_defaults(provider, api_base, model_name)
-    model = (model_name or "").strip() or default_model
+        tasks, skipped = arch.expand_task_entries(tasks, architectures, tasks_root=tasks_root or _default_tasks_root())
+        if not tasks:
+            raise ValueError("No applicable architecture. Check applicability or add native.")
+        header = "".join(f"# not applicable: {t} / {a}: {why.splitlines()[0] if why else 'unknown'}\n"
+                         for t, a, why in skipped)
     payload = {
         "mode": mode or "stub",
-        "seeds": [123],
-        "max_workers": 2,
+        "seeds": settings["seeds"],
+        "max_workers": 1,
         "resume": "auto",
-        "llm": {
-            "provider": provider,
-            "base_url": base,
-            "model": model,
-            "api_key_env": "OPENROUTER_API_KEY" if provider == "openrouter" else "OPENAI_API_KEY",
-        },
+        "llm": _model_options(provider, api_base, model_name),
         "tags": ["ui-generated"],
         "trainer_kwargs": {"verbose": bool(verbose)},
         "tasks": tasks,
-        "trainers": [
-            {"id": tid, "params_variants": [_default_params_for_trainer(tid)]}
-            for tid in selected_trainers
-        ],
+        "trainers": [{"id": tid, "params_variants": [params[tid]]} for tid in selected_trainers],
     }
+    expand_matrix(RunConfig.from_dict(payload))
     try:
         import yaml
-
-        return header + yaml.safe_dump(payload, sort_keys=False)
-    except Exception:
+    except ImportError:
         return header + json.dumps(payload, indent=2)
+    return header + yaml.safe_dump(payload, sort_keys=False)
 
 
-def _apply_llm_env(provider: str, api_base: str, api_key: str, model_name: str) -> None:
-    """Apply optional runtime LLM settings from UI controls."""
-    provider = (provider or "custom").lower()
-    if not (api_key or "").strip() and provider in {"openai", "openrouter"}:
-        base, key, _ = _provider_defaults(provider, api_base, model_name)
-        if api_base == base:
-            api_key = key
-    if api_key and api_key.strip():
-        if provider == "openrouter":
-            os.environ["OPENROUTER_API_KEY"] = api_key.strip()
-            os.environ["OPENAI_API_KEY"] = api_key.strip()
-        elif provider == "openai":
-            os.environ["OPENAI_API_KEY"] = api_key.strip()
-        else:
-            os.environ["OPENAI_API_KEY"] = api_key.strip()
-            os.environ["OPENROUTER_API_KEY"] = api_key.strip()
-    if api_base and api_base.strip():
-        os.environ["OPENAI_API_BASE"] = api_base.strip()
-        os.environ["OPENAI_BASE_URL"] = api_base.strip()
-    if model_name and model_name.strip():
-        os.environ["TRACE_LITELLM_MODEL"] = model_name.strip()
+_RUN_LOCK = RLock()
+
+
+@contextmanager
+def _run_environment(cfg: RunConfig, api_key: str = "") -> Iterator[None]:
+    """Serialize UI launches and restore exactly the environment entries the runner can change."""
+    keys = ("OPENROUTER_API_KEY", "OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_API_BASE",
+            "TRACE_LITELLM_MODEL", "OLLAMA_API_BASE", "TRACE_BENCH_MODE")
+    with _RUN_LOCK:
+        previous = {k: os.environ.get(k) for k in keys}
+        try:
+            provider = cfg.llm.get("provider")
+            base = cfg.llm.get("base_url") or cfg.llm.get("api_base")
+            if cfg.mode == "real":
+                if provider == "ollama" and base:
+                    os.environ["OLLAMA_API_BASE"] = base
+                if provider in ("openrouter", "openai", "custom"):
+                    name = "OPENROUTER_API_KEY" if provider == "openrouter" else "OPENAI_API_KEY"
+                    if api_key.strip():
+                        os.environ[name] = api_key.strip()
+                    elif provider != "custom" and not os.getenv(name) and cfg.llm.get("api_key_env", name) == name:
+                        default, key, _ = _provider_defaults(provider)
+                        if key and base in (None, default):
+                            os.environ[name] = key
+            yield
+        finally:
+            for name, value in previous.items():
+                if value is None:
+                    os.environ.pop(name, None)
+                else:
+                    os.environ[name] = value
 
 
 def _normalize_config_source(raw: str) -> str:
@@ -602,8 +675,6 @@ def _run_config(
     if runs_dir_text:
         cfg.runs_dir = runs_dir_text
     cfg, rerun_all = _apply_overrides(cfg, mode, max_workers, resume, job_timeout, force, logger_override)
-    if cfg.job_timeout is None:
-        cfg.job_timeout = default_timeout(cfg.mode)
     runner = BenchRunner(cfg, tasks_root=tasks_root, job_timeout=cfg.job_timeout)
     summary = runner.run(force=rerun_all)
     counts, code = summary.outcome()
@@ -611,69 +682,97 @@ def _run_config(
     return f"Run {status} · {summary.run_id} · {counts} · {cfg.mode}", summary.run_id
 
 
-def _unified_run(
-    runs_dir_text: str,
-    tasks_root: str,
-    editor_text: str,
-    uploaded,
-    config_path: str,
-    config_source: str = "",
-    mode: str = "",
-    max_workers: int = 0,
-    resume: str = "",
-    job_timeout: Optional[float] = None,
-    force: bool = False,
-    logger_override: str | None = None,
-    provider: str = "custom",
-    api_base: str = "",
-    api_key: str = "",
-    model_name: str = "",
-) -> Tuple[str, str]:
-    """Single run handler with explicit source selection."""
+def _prepare_launch(
+    runs_dir_text: str, tasks_root: str, editor_text: str, uploaded: Any, config_path: str,
+    config_source: str = "", mode: str = "", max_workers: int = 0, resume: str = "",
+    job_timeout: Optional[float | str] = None, force: bool = False, logger_override: str | None = None,
+    provider: str = "custom", api_base: str = "", api_key: str = "", model_name: str = "",
+    override_llm: bool = False,
+) -> Tuple[RunConfig, str, bool, str]:
+    """Resolve exactly one input and all run controls before dispatching any work."""
+    source = _normalize_config_source(config_source)
+    if not source:
+        source = "editor" if (editor_text or "").strip() else "upload" if uploaded is not None else "picker"
+    if source == "editor" and (editor_text or "").strip():
+        data = parse_config_text(editor_text)
+    elif source == "upload" and uploaded is not None:
+        data = parse_config_text(_config_file_text(uploaded))
+    elif source == "picker" and config_path:
+        data = parse_config_text(_config_file_text(config_path))
+    else:
+        raise ValueError(f"No config provided for {source or 'the selected source'}.")
+    reject_inline_credentials(data)
+    cfg = RunConfig.from_dict(data)
+    if not cfg.tasks:
+        raise ValueError("Select at least one task.")
+    cfg.runs_dir = runs_dir_text or cfg.runs_dir
+    cfg, rerun = _apply_overrides(cfg, mode, max_workers, resume, job_timeout, force, logger_override)
+    if override_llm:
+        cfg.llm.pop("api_base", None)
+        cfg.llm.pop("api_key_env", None)
+        cfg.llm.update(_model_options(provider, api_base, model_name))
+    if api_key and (not override_llm or provider == "ollama"):
+        raise ValueError("To use a manual key, enable the provider override and choose a keyed provider.")
+    cfg.validate()
+    from trace_bench.registry import expand_special_tasks
+
+    cfg.tasks = expand_special_tasks(cfg.tasks, tasks_root)
+    return cfg, tasks_root, rerun, api_key or ""
+
+
+def _preview_run(*args: Any, **kwargs: Any) -> Dict[str, Any]:
+    """Show the effective job matrix without loading datasets, constructing a runner or exposing keys."""
     try:
-        _apply_llm_env(provider, api_base, api_key, model_name)
-        source = _normalize_config_source(config_source)
-
-        # Backward-compatible priority mode (legacy callers/tests):
-        # editor > upload > picker when source is omitted.
-        if source in {"", "auto"}:
-            if editor_text and editor_text.strip():
-                source = "editor"
-            elif uploaded is not None:
-                source = "upload"
-            elif config_path:
-                source = "picker"
-            else:
-                return "No config provided. Use the editor, upload a file, or select from configs.", ""
-
-        if source == "editor":
-            if not editor_text or not editor_text.strip():
-                return "No config provided (editor is empty).", ""
-            try:
-                import yaml
-                data = yaml.safe_load(editor_text)
-            except Exception:
-                data = json.loads(editor_text)
-            if not isinstance(data, dict):
-                return "Config must be a YAML/JSON mapping.", ""
-            cfg = RunConfig.from_dict(data)
-            return _run_config(cfg, runs_dir_text, tasks_root, mode, max_workers, resume, job_timeout, force, logger_override)
-
-        if source == "upload":
-            if uploaded is None:
-                return "No config uploaded.", ""
-            path = getattr(uploaded, "name", None) or str(uploaded)
-            cfg = load_config(path)
-            return _run_config(cfg, runs_dir_text, tasks_root, mode, max_workers, resume, job_timeout, force, logger_override)
-
-        if source == "picker":
-            if not config_path:
-                return "No config selected in picker.", ""
-            cfg = load_config(config_path)
-            return _run_config(cfg, runs_dir_text, tasks_root, mode, max_workers, resume, job_timeout, force, logger_override)
-
-        return "No config provided. Use the editor, upload a file, or select from configs.", ""
+        cfg, _, force, _ = _prepare_launch(*args, **kwargs)
+        jobs = expand_matrix(cfg)
+        budgets = ("num_steps", "num_iters", "num_search_iterations", "max_steps", "num_epochs",
+                   "num_batches", "num_candidates", "num_proposals", "batch_size", "train_batch_size",
+                   "reflection_minibatch_size")
+        splits = ("num_train", "num_validate", "num_test", "architecture", "objective_mode", "generation_backend",
+                  "target_model_id", "harbor_model", "harbor_env")
+        warnings = []
+        if cfg.mode == "real":
+            warnings.append("Live run. Jobs can make multiple billable calls, including evaluation.")
+        if cfg.max_workers > 1:
+            warnings.append("Concurrent jobs can share process state. Use one worker for reproducible comparisons.")
+        if any(t.id.startswith("dea:") for t in cfg.tasks):
+            warnings.append("DEA generation and embedding backends are separate from the optimizer model.")
+        if any(t.id.startswith("terminal_bench:") for t in cfg.tasks):
+            warnings.append("Real Terminal-Bench requires Harbor, an environment and a separate Harbor model.")
+        return {
+            "mode": cfg.mode, "jobs": len(jobs), "seeds": sorted({j.seed for j in jobs}),
+            "model": cfg.llm.get("model") or os.getenv("TRACE_LITELLM_MODEL") or "environment default",
+            "provider": cfg.llm.get("provider", "environment default"), "warnings": warnings,
+            **({"dspy_model": cfg.llm["dspy_model"]} if cfg.llm.get("dspy_model") else {}),
+            "timeout_seconds": cfg.job_timeout, "workers": cfg.max_workers,
+            "destination": str(Path(cfg.runs_dir) / (cfg.run_id or "<new run>")),
+            "resume": "force rerun" if force else cfg.resume,
+            "tasks": [{"task": t.id, **{k: t.eval_kwargs[k] for k in splits if k in t.eval_kwargs},
+                       **({"trainable_params": t.trainable_params} if t.trainable_params else {})} for t in cfg.tasks],
+            "trainers": [
+                {"trainer": j.trainer_id, "seeds": j.trainer.seeds or cfg.seeds,
+                 "optimizer": j.trainer.optimizer or "default", "logger": j.trainer.logger or "default",
+                 **{k: v for k, v in j.resolved_kwargs["trainer_kwargs"].items() if k in budgets}}
+                for j in jobs if j.task is cfg.tasks[0] and j.seed == (j.trainer.seeds or cfg.seeds)[0]
+            ],
+        }
     except ValueError as exc:
+        return {"error": str(exc)}
+    except (OSError, TypeError):
+        return {"error": "Check the selected configuration and field types."}
+
+
+def _unified_run(*args: Any, **kwargs: Any) -> Tuple[str, str]:
+    """Dispatch only a valid launch and keep provider settings local to this run."""
+    key = ""
+    try:
+        cfg, tasks_root, force, key = _prepare_launch(*args, **kwargs)
+        expand_matrix(cfg)
+        with _run_environment(cfg, key):
+            return _run_config(cfg, cfg.runs_dir, tasks_root, "", 0, "", None, force)
+    except ValueError as exc:
+        if key.strip() and key.strip() in str(exc):
+            return "Run failed. Check the provider and override key.", ""
         return f"Invalid input: {exc}", ""
     except Exception as exc:
         return f"Run failed ({type(exc).__name__}). Check the local run log.", ""
@@ -709,7 +808,7 @@ def _resume_run(
             return f"No config snapshot found in {run_path}", ""
 
         cfg = load_config(str(config_path))
-        cfg.runs_dir = runs_dir_text
+        cfg.runs_dir = runs_dir_text if new_run_id else str(run_path.parent)
         cfg.resume = "auto"
         if not new_run_id:
             cfg.run_id = run_id  # preserve original run directory
@@ -719,7 +818,8 @@ def _resume_run(
         if cfg.job_timeout is None:
             cfg.job_timeout = default_timeout(cfg.mode)
         runner = BenchRunner(cfg, tasks_root=tasks_root, job_timeout=cfg.job_timeout)
-        summary = runner.run(force=False)
+        with _run_environment(cfg):
+            summary = runner.run(force=False)
         if summary.results:
             counts, code = summary.outcome()
             return f"Resume {'incomplete' if code else 'complete'} · {summary.run_id} · {counts}", summary.run_id
@@ -738,6 +838,10 @@ def build_ui(
     tasks_root: Optional[str] = None,
     extra_tabs: Optional[Sequence[Tuple[str, TabBuilder]]] = None,
     include_registered_tabs: bool = True,
+    *,
+    session_setup: Optional[Dict[str, Any]] = None,
+    review_gate: Any = None,
+    poll_seconds: float = 2.0,
 ):
     """Build the Gradio Blocks app without launching it.
 
@@ -745,6 +849,7 @@ def build_ui(
     ``(title, builder)`` added after the built-in tabs, on top of the tabs
     registered with :func:`register_ui_tab` and the ``trace_bench.ui_tabs``
     entry points (set ``include_registered_tabs=False`` to ignore those).
+    Pass ``session_setup`` and ``review_gate`` together for a notebook-owned session.
     """
     gr = _import_gradio()
     if gr is None:
@@ -759,22 +864,44 @@ def build_ui(
 
     # --- Internal callbacks ---
 
-    def _refresh_configs(configs_dir_text: str):
-        choices = _list_configs(configs_dir_text)
-        return gr.Dropdown(choices=choices, value=(choices[0] if choices else None))
+    from trace_bench.registry import _ALLOWED_BENCHES
+    from trace_bench.ui.compare import build_compare_tab, gain_chart, job_choices, load_job_rows
 
-    def _load_config_to_editor(config_path: str):
-        if not config_path:
-            return ""
+    initial_config = next((p for p in initial_configs if Path(p).name == "smoke.yaml"), None)
+    if initial_config:
         try:
-            return Path(config_path).read_text(encoding="utf-8")
-        except Exception as exc:
-            return f"# Error reading config: {exc}"
+            if load_config(initial_config).mode != "stub":
+                initial_config = None
+        except (OSError, ValueError, TypeError):
+            initial_config = None
 
-    def _refresh_runs(runs_dir_text: str):
-        recs = discover_runs(runs_dir_text)
-        choices = [(r.label or r.run_id, str(r.run_dir)) for r in recs]
-        return gr.Dropdown(choices=choices, value=(choices[0][1] if choices else None))
+    def _refresh_configs(folder: str, current: str) -> Any:
+        """Refresh choices without selecting a new live configuration."""
+        choices = _list_configs(folder)
+        return gr.Dropdown(choices=choices, value=current if current in choices else None)
+
+    def _build_draft(*args: Any) -> Tuple[str, str]:
+        """Switch sources only after the new draft validates."""
+        try:
+            return _compose_editor_config(*args), "editor"
+        except ValueError as exc:
+            raise gr.Error(str(exc)) from exc
+
+    def _refresh_runs(folder: str, selected: str = "") -> Any:
+        """Keep the exact selected path, even when sibling folders have the same run ID."""
+        choices = run_choices(folder)
+        value = selected if selected in {p for _, p in choices} else choices[0][1] if choices else None
+        return gr.Dropdown(choices=choices, value=value)
+
+    def _after_run(folder: str, run_id: str, selected: str, new_id: bool = True) -> Tuple[Any, str]:
+        """Link the completed run and never display an unrelated last-modified run on error."""
+        if not run_id:
+            return gr.skip(), ""
+        path = Path(folder) / run_id if new_id else Path(selected)
+        if not path.is_dir():
+            return gr.skip(), "Refresh the run directory to see these results."
+        rows = load_job_rows(path)
+        return _refresh_runs(folder, str(path)), gain_chart(rows[:8])
 
     def _load_selected_run(runs_dir_text: str, selected_run: str):
         if not selected_run:
@@ -806,21 +933,25 @@ def build_ui(
             return filtered
         return [row for row in filtered if _cell_to_text(row.get("task_id", "")) == task_id]
 
-    def _job_ids_from_rows(rows: List[Dict[str, Any]]) -> List[str]:
-        ids: List[str] = []
-        for r in rows or []:
-            jid = r.get("job_id")
-            if jid:
-                ids.append(str(jid))
-        return ids
-
-    def _load_job(runs_dir_text: str, selected_run: str, job_id: str):
+    def _load_job(runs_dir_text: str, selected_run: str, job_id: str) -> tuple:
+        """Show evaluation and proposal evidence alongside the saved state snapshots."""
         if not selected_run or not job_id:
-            return "", "{}", "{}", "", "", "", "", "", "", "", ""
+            return "", "{}", "{}", "", "", "", "", "", "", "", "", {}, {}
         run_path = Path(selected_run)
         if not run_path.exists():
             run_path = Path(runs_dir_text) / selected_run
         d = load_job_details(run_path, job_id)
+        record = d["evaluation"]
+        summary = {k: d["job_results"].get(k) for k in (
+            "status", "evaluation_split", "score_val_initial", "score_val_final", "score_val",
+            "score_test", "total_tokens", "token_scope", "time_seconds",
+        )}
+        summary["selection"] = record.get("selection")
+        summary["examples"] = {k: record[k].get("n") for k in ("val_initial", "val_final", "test")
+                               if isinstance(record.get(k), dict)}
+        summary["warnings"] = d["job_meta"].get("warnings", [])
+        summary["candidate_validation"] = [s for s in d["stdout_tail"].splitlines()
+                                            if s.startswith("Validating newly proposed candidates:")][-5:]
         return (
             d["job_dir"],
             json.dumps(d["job_meta"], indent=2, ensure_ascii=False),
@@ -833,9 +964,13 @@ def build_ui(
             d.get("final_state_yaml", json.dumps(d.get("final_state", {}), indent=2, ensure_ascii=False)),
             d.get("state_history_tail", ""),
             json.dumps(d.get("initial_state", {}), indent=2, ensure_ascii=False),
+            summary, record,
         )
 
-    def _load_and_filter(runs_dir_text: str, selected_run: str, suite: str, status: str, trainer_id: str, task_sub: str):
+    def _load_and_filter(
+        runs_dir_text: str, selected_run: str, suite: str = "", status: str = "", trainer_id: str = "", task_sub: str = "",
+    ) -> tuple:
+        """Refresh filters from the active run, resetting them on a run change."""
         cfg_text, rows, env_text, summary, manifest, tb, leaderboard, files_index = _load_selected_run(runs_dir_text, selected_run)
 
         suite_choices = _dropdown_choices(rows, "suite")
@@ -854,12 +989,12 @@ def build_ui(
         leader_headers, leader_data = _rows_to_table(leaderboard, fallback_headers=LEADERBOARD_COLUMNS)
         return (
             cfg_text,
-            gr.Dataframe(headers=headers, value=data),
+            gr.Dataframe(headers=headers, value=data, interactive=False),
             env_text,
             summary,
             manifest,
             tb,
-            gr.Dataframe(headers=leader_headers, value=leader_data),
+            gr.Dataframe(headers=leader_headers, value=leader_data, interactive=False),
             files_index,
             gr.Dropdown(choices=suite_choices, value=suite_selected),
             gr.Dropdown(choices=status_choices, value=status_selected),
@@ -867,270 +1002,182 @@ def build_ui(
             gr.Dropdown(choices=task_choices, value=task_selected),
         )
 
-    def _load_jobs(runs_dir_text: str, selected_run: str):
-        if not selected_run:
-            recs = discover_runs(runs_dir_text)
-            if not recs:
-                return gr.Dropdown(choices=[], value=None)
-            selected_run = str(recs[0].run_dir)
-        run_path = Path(selected_run)
-        if not run_path.exists():
-            run_path = Path(runs_dir_text) / selected_run
-        d = load_run_summary(run_path)
-        ids = _job_ids_from_rows(d["results_rows"])
-        return gr.Dropdown(choices=ids, value=(ids[0] if ids else None))
-
-    def _init_launch_state(tasks_root: str, bench: str, configs_dir: str, provider: str, current_base: str, current_model: str):
-        gr = _import_gradio()
-        tasks_text, tasks_update = _discover_tasks_for_ui(tasks_root, bench)
-        trainers_text, trainers_update = _discover_trainers_for_ui()
-        configs = _list_configs(configs_dir)
-        first = configs[0] if configs else None
-        editor_text = _load_config_to_editor(first) if first else ""
-        base, key, model_update, hint = _provider_ui_state(provider, current_base, current_model)
-        combined = "\n".join([x for x in [tasks_text, "", trainers_text] if x])
-        return (
-            combined,
-            tasks_update,
-            trainers_update,
-            gr.Dropdown(choices=configs, value=first),
-            editor_text,
-            base,
-            key,
-            model_update,
-            hint,
-        )
+    def _load_jobs(folder: str, selected: str) -> tuple:
+        """Change the job list and its details together, including when a run is empty."""
+        choices = job_choices(load_run_summary(selected)["results_rows"]) if selected else []
+        first = choices[0][1] if choices else None
+        return gr.Dropdown(choices=choices, value=first), *_load_job(folder, selected, first)
 
     # --- Build UI ---
 
     ui_css = """
-    .tb-shell {border: 1px solid #c7d2e0; border-radius: 10px; padding: 8px; background: linear-gradient(180deg, #f8fbff 0%, #f3f6fb 100%);}
-    .tb-left {border-right: 1px solid #d6deea; padding-right: 8px;}
-    .tb-title {font-weight: 700; margin: 0 0 4px 0;}
-    /* Keep top-level tabs visible while scrolling long content */
     .gradio-container [role="tablist"] {
-        position: sticky;
-        top: 0;
-        z-index: 20;
-        background: #f8fbff;
-        border-bottom: 1px solid #d6deea;
-        padding: 4px 0;
+        position: sticky; top: 0; z-index: 20; background: var(--body-background-fill);
     }
-    #tb-methods, #tb-tasks {
-        max-height: 280px;
-        overflow-y: auto;
-        border: 1px solid #d6deea;
-        border-radius: 8px;
-        padding: 6px;
-        background: #ffffff;
-    }
-    .tb-tasks-heading {
-        margin-top: 12px;
+    .tb-gain {width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums;}
+    .gradio-container .tb-gain :is(td, th) {text-align: left; padding: 10px; border: 0;
+        border-bottom: 1px solid var(--border-color-primary);}
+    .tb-gain td strong {font-variant-numeric: tabular-nums;}
+    .tb-gain th {position: sticky; top: 0; background: var(--block-background); z-index: 1;}
+    .tb-gain td {font-size: .9rem; overflow-wrap: anywhere; min-width: 90px;}
+    .tb-gain td:first-child, .tb-gain td:nth-child(2) {min-width: 145px; max-width: 260px;}
+    .tb-gain summary {cursor: pointer;}
+    .tb-axis {width: 120px; background: linear-gradient(90deg, transparent 49.5%, currentColor 50%, transparent 50.5%);
+              background-color: var(--background-fill-secondary); margin-top: 5px;}
+    @media (max-width: 760px) {
+        .gradio-container .tb-gain, .tb-gain tbody {display:block;}
+        .tb-gain thead {position:absolute; width:1px; height:1px; overflow:hidden;}
+        .tb-gain tr {display:grid; grid-template-columns: repeat(2, minmax(0, 1fr));
+            border-bottom:1px solid var(--border-color-primary); padding: 8px 0;}
+        .gradio-container .tb-gain tr td {display:block; min-width:0; max-width:none; border:none; padding:4px;}
+        .tb-gain tr td:is(:nth-child(-n+2), :last-child) {grid-column:span 2;}
+        .tb-gain td[data-label]::before {content:attr(data-label); display:block; font-size: .75rem; opacity:.8;}
     }
     """
 
     with gr.Blocks(title="Trace-Bench UI", css=ui_css) as demo:
-        gr.Markdown("# Trace-Bench UI")
-        gr.Markdown(
-            "Artifacts under `runs/<run_id>/` are canonical. "
-            "UI reads filesystem; MLflow/TB mirror it."
-        )
+        gr.Markdown("# Trace-Bench")
+        runs = run_choices(initial_runs_dir)
+        with gr.Row(equal_height=True):
+            runs_dir_text = gr.Textbox(value=initial_runs_dir, label="runs_dir", scale=2)
+            run_selector = gr.Dropdown(choices=runs, value=runs[0][1] if runs else None, scale=3,
+                                       label="Run for Browse, Inspector and Compare")
+            refresh_btn = gr.Button("Refresh runs", scale=1, min_width=120)
+        refresh_btn.click(_refresh_runs, inputs=[runs_dir_text, run_selector], outputs=[run_selector])
+        runs_dir_text.blur(_refresh_runs, inputs=[runs_dir_text, run_selector], outputs=[run_selector])
 
         with gr.Tabs():
-            # ========== TAB 1: Launch Run ==========
             with gr.Tab("Launch Run"):
-                with gr.Row(elem_classes=["tb-shell"]):
-                    with gr.Column(scale=4, elem_classes=["tb-left"]):
-                        gr.Markdown("### LLM setups")
-                        with gr.Row():
-                            provider = gr.Dropdown(
-                                choices=["custom", "openai", "openrouter"],
-                                value="openrouter",
-                                label="provider",
-                            )
-                            api_base = gr.Textbox(
-                                value=os.environ.get("OPENAI_BASE_URL", ""),
-                                label="host/base URL",
-                                placeholder="https://openrouter.ai/api/v1",
-                            )
-                            api_key = gr.Textbox(
-                                value="",
-                                label="key",
-                                type="password",
-                                placeholder="optional override",
-                            )
-                        model_name = gr.Textbox(
-                            value=os.environ.get("TRACE_LITELLM_MODEL", "") or DEFAULT_OPENROUTER_MODEL,
-                            label="model",
-                            placeholder=DEFAULT_OPENROUTER_MODEL,
-                        )
-                        model_hint = gr.Markdown(
-                            _provider_model_hint("openrouter")[1]
-                        )
-
-                        with gr.Row():
-                            runs_dir_text = gr.Textbox(
-                                value=initial_runs_dir, label="runs_dir",
-                            )
-                            tasks_root_box = gr.Textbox(
-                                value=initial_tasks_root, label="tasks_root",
-                            )
-                        bench_selector = gr.Dropdown(
-                            choices=["", "llm4ad", "trace_examples", "internal", "veribench", "dea"],
-                            value="", label="bench filter",
-                        )
-
-                        with gr.Row():
-                            discover_tasks_btn = gr.Button("Discover Tasks", variant="secondary")
-                            discover_trainers_btn = gr.Button("Discover Trainers", variant="secondary")
-                        gr.Markdown("#### Methods")
-                        selected_trainers = gr.CheckboxGroup(choices=[], show_label=False, elem_id="tb-methods")
-                        gr.Markdown("#### Tasks", elem_classes=["tb-tasks-heading"])
-                        selected_tasks = gr.CheckboxGroup(choices=[], show_label=False, elem_id="tb-tasks")
-                        architectures = gr.CheckboxGroup(choices=_architecture_names(), value=["native"],
-                                                         label="Architectures")
-                        check_arch_btn = gr.Button("Check applicability", variant="secondary")
-                        arch_table = gr.Markdown()
-                        discovery_output = gr.Textbox(label="Discovery results", lines=6, interactive=False)
-
-                        with gr.Row():
-                            configs_dir_box = gr.Textbox(value=initial_configs_dir, label="configs dir")
-                            refresh_configs_btn = gr.Button("Refresh configs", variant="secondary")
-                        config_source = gr.Radio(
-                            choices=["picker", "upload", "editor"],
-                            value="picker",
-                            label="config source",
-                        )
-                        config_picker = gr.Dropdown(choices=initial_configs, label="config picker (select from list)")
-                        config_upload = gr.File(label="upload config (YAML/JSON)")
-
-                        config_editor = gr.Code(
-                            label="Config editor",
-                            language="yaml",
-                            lines=16,
-                        )
-                        build_editor_btn = gr.Button("Build config from selected Methods/Tasks", variant="secondary")
-
-                        with gr.Row():
-                            save_path_box = gr.Textbox(label="save as", placeholder="configs/my_custom.yaml")
-                            save_btn = gr.Button("Save config", variant="secondary")
-                        save_log = gr.Textbox(label="Save status", interactive=False)
+                with gr.Row():
+                    with gr.Column(scale=6):
+                        gr.Markdown("### Configuration")
+                        config_source = gr.Radio(choices=["picker", "upload", "editor"],
+                                                 info="Picker and upload run their files. Building or typing activates the editor.",
+                                                 value="picker" if initial_config else "editor", label="config source")
+                        config_picker = gr.Dropdown(choices=initial_configs, value=initial_config,
+                                                    label="config picker (select from list)")
+                        with gr.Accordion("Upload or change config directory", open=False):
+                            config_upload = gr.File(label="Upload YAML or JSON", file_types=[".yaml", ".yml", ".json"])
+                            with gr.Row():
+                                configs_dir_box = gr.Textbox(value=initial_configs_dir, label="Config directory")
+                                refresh_configs_btn = gr.Button("Refresh configs")
+                        with gr.Accordion("Build from tasks and trainers", open=False):
+                            gr.Markdown("Building replaces the editor draft. Choose a suite for DEA or Terminal-Bench. "
+                                        "Use HF for BBEH and QA. Other task options belong in `eval_kwargs`.")
+                            with gr.Row():
+                                bench_selector = gr.Dropdown(
+                                    choices=[("Default suites", ""), *sorted(_ALLOWED_BENCHES)],
+                                    value="", label="bench filter",
+                                )
+                                selected_tasks = gr.Dropdown(choices=[], multiselect=True, label="Tasks", scale=3)
+                            selected_trainers = gr.CheckboxGroup(choices=[], label="Trainers")
+                            with gr.Row():
+                                seeds = gr.Textbox(value="123", label="Seeds · comma-separated")
+                                steps = gr.Number(value=1, label="Steps", precision=0, minimum=1)
+                                batch = gr.Textbox(label="Batch size", placeholder="Trainer default")
+                            with gr.Row():
+                                candidates = gr.Number(value=2, label="PrioritySearch candidates", precision=0, minimum=1)
+                                proposals = gr.Number(value=2, label="PrioritySearch proposals", precision=0, minimum=1)
+                            gr.Markdown("Steps and batch size apply to PrioritySearch, GEPA and OptimizeAnything. "
+                                        "Use YAML for other trainers. Blank split sizes use task defaults.")
+                            with gr.Row():
+                                train_n = gr.Textbox(label="HF / DEA train")
+                                val_n = gr.Textbox(label="HF / DEA validation")
+                                test_n = gr.Textbox(label="HF / DEA test", placeholder="0 disables")
+                            with gr.Accordion("Architectures and discovery", open=False):
+                                architectures = gr.CheckboxGroup(choices=_architecture_names(), value=["native"],
+                                                                 label="Architectures")
+                                check_arch_btn = gr.Button("Check applicability")
+                                arch_table = gr.Markdown()
+                                with gr.Row():
+                                    discover_tasks_btn = gr.Button("Discover Tasks")
+                                    discover_trainers_btn = gr.Button("Discover Trainers")
+                                discovery_output = gr.Textbox(label="Discovery results", lines=4, interactive=False)
+                                verbose_trainer = gr.Checkbox(value=False, label="Verbose trainer output")
+                            build_editor_btn = gr.Button("Build configuration")
+                        config_editor = gr.Code(value=_load_uploaded_config_to_editor(initial_config),
+                                                label="Config editor", language="yaml", lines=12, interactive=True)
+                        with gr.Accordion("Save draft as a new configuration", open=False):
+                            save_path_box = gr.Textbox(label="Filename in configs", placeholder="my_experiment.yaml")
+                            save_btn = gr.Button("Save config")
+                            save_log = gr.Textbox(label="Save status", interactive=False)
 
                     with gr.Column(scale=5):
                         gr.Markdown("### Run controls")
                         with gr.Row():
-                            mode = gr.Dropdown(choices=["", "stub", "real"], value="", label="Mode override (blank inherits config)")
-                            max_workers = gr.Number(value=0, label="max_workers (0=keep)", minimum=0, precision=0)
-                            resume = gr.Dropdown(choices=["", "auto", "failed", "none"], value="", label="resume")
-                            logger_override = gr.Dropdown(
-                                choices=_logger_choices(),
-                                value="default",
-                                label="logger override",
-                            )
+                            mode = gr.Dropdown(choices=[("From config", ""), "stub", "real"], value="", label="Mode")
+                            max_workers = gr.Number(value=0, label="Workers · 0 keeps config", minimum=0, precision=0)
+                        with gr.Accordion("Model for builder or explicit override", open=False):
+                            gr.Markdown("The builder uses these settings. Existing YAML and environment settings take "
+                                        "precedence at launch unless you enable the override.")
+                            provider = gr.Dropdown(choices=["custom", "openai", "openrouter", "ollama"],
+                                                   value="openrouter", label="Provider")
+                            api_base = gr.Textbox(value="https://openrouter.ai/api/v1", label="Base URL")
+                            model_name = gr.Textbox(value=DEFAULT_OPENROUTER_MODEL, label="Model")
+                            model_hint = gr.Markdown(_provider_model_hint("openrouter")[1])
+                            override_llm = gr.Checkbox(label="Override provider, base URL and model for this run")
+                            api_key = gr.Textbox(value="", label="Optional key for this override", type="password",
+                                                 placeholder="Use server environment")
+                        with gr.Accordion("Execution, logging and task root", open=False):
+                            tasks_root_box = gr.Textbox(value=initial_tasks_root, label="tasks_root for launch and resume")
+                            job_timeout = gr.Textbox(value="", label="Timeout in seconds · 0 disables",
+                                                    placeholder="From config, otherwise 600 real / 0 stub")
+                            with gr.Row():
+                                resume = gr.Dropdown(choices=[("From config", ""), "auto", "failed", "none"],
+                                                     value="", label="Resume policy")
+                                logger_override = gr.Dropdown(choices=_logger_choices(), value="default",
+                                                              label="Logger override")
+                            force = gr.Checkbox(value=False, label="Force rerun of all jobs, ignoring resume")
+                        gr.Markdown("Choose trainable prompts, functions and other targets in **Optimisation setup**.")
+                        gr.Markdown("Preview checks the matrix without running models. **Real runs can incur charges.** "
+                                    "Interrupt the host terminal or notebook to stop a run.")
                         with gr.Row():
-                            verbose_trainer = gr.Checkbox(value=False, label="verbose trainer/log output")
-                        with gr.Row():
-                            job_timeout = gr.Number(
-                                value=None, label="Timeout in seconds (blank inherits config, 0 disables)", minimum=0
-                            )
-                            force = gr.Checkbox(value=False, label="force rerun")
-
-                        with gr.Row():
+                            preview_btn = gr.Button("Preview plan")
                             run_btn = gr.Button("Run", variant="primary")
-                            stop_btn = gr.Button("How to interrupt this run")
-                        run_log = gr.Textbox(label="Run log", lines=4)
+                        plan = gr.JSON(label="Effective configuration", open=True)
+                        run_log = gr.Textbox(label="Run log", lines=2, interactive=False)
                         last_run_id = gr.Textbox(label="Last run_id", interactive=False)
+                latest = gr.HTML(label="Last launch · first eight jobs")
 
-                        gr.Markdown("### Current best / metrics")
-                        latest_summary = gr.Code(label="Latest summary.json", language="json")
-                        latest_results = gr.Dataframe(label="Latest results.csv rows")
-                        refresh_latest_btn = gr.Button("Refresh latest run view", variant="secondary")
-
-                def _latest_run_view(runs_dir_text: str):
-                    recs = discover_runs(runs_dir_text)
-                    if not recs:
-                        return "{}", gr.Dataframe(headers=list(RESULT_COLUMNS), value=[])
-                    d = load_run_summary(recs[0].run_dir)
-                    headers, data = _rows_to_table(
-                        d["results_rows"][:20],
-                        fallback_headers=list(RESULT_COLUMNS),
-                    )
-                    return json.dumps(d["summary"], indent=2), gr.Dataframe(headers=headers, value=data)
-
-                discover_tasks_btn.click(
-                    _discover_tasks_for_ui,
-                    inputs=[tasks_root_box, bench_selector],
-                    outputs=[discovery_output, selected_tasks],
-                )
-                discover_trainers_btn.click(
-                    _discover_trainers_for_ui,
-                    inputs=[],
-                    outputs=[discovery_output, selected_trainers],
-                )
-                build_editor_btn.click(
-                    _compose_editor_config,
-                    inputs=[mode, selected_tasks, selected_trainers, provider, api_base, model_name, verbose_trainer,
-                            architectures],
-                    outputs=[config_editor],
-                )
-                check_arch_btn.click(_architecture_table, inputs=[selected_tasks], outputs=[arch_table])
-                refresh_configs_btn.click(_refresh_configs, inputs=[configs_dir_box], outputs=[config_picker])
-                config_picker.change(_load_config_to_editor, inputs=[config_picker], outputs=[config_editor])
-                config_upload.change(_load_uploaded_config_to_editor, inputs=[config_upload], outputs=[config_editor])
+                discover_inputs = [tasks_root_box, bench_selector, selected_tasks]
+                for event in (discover_tasks_btn.click, bench_selector.input):
+                    event(_discover_tasks_for_ui, inputs=discover_inputs, outputs=[discovery_output, selected_tasks])
+                discover_trainers_btn.click(_discover_trainers_for_ui, inputs=[selected_trainers],
+                                            outputs=[discovery_output, selected_trainers])
+                demo.load(_discover_tasks_for_ui, inputs=discover_inputs, outputs=[discovery_output, selected_tasks])
+                demo.load(_discover_trainers_for_ui, inputs=[selected_trainers],
+                          outputs=[discovery_output, selected_trainers])
+                draft_inputs = [mode, selected_tasks, selected_trainers, provider, api_base, model_name,
+                                verbose_trainer, architectures, tasks_root_box, seeds, steps, candidates,
+                                proposals, batch, train_n, val_n, test_n]
+                build_editor_btn.click(_build_draft, inputs=draft_inputs, outputs=[config_editor, config_source])
+                check_arch_btn.click(_architecture_table, inputs=[selected_tasks, tasks_root_box, train_n, val_n, test_n],
+                                     outputs=[arch_table])
+                refresh_configs_btn.click(_refresh_configs, inputs=[configs_dir_box, config_picker], outputs=[config_picker])
+                config_picker.input(lambda p: (_load_uploaded_config_to_editor(p), "picker"),
+                                    inputs=[config_picker], outputs=[config_editor, config_source])
+                config_upload.upload(lambda p: (_load_uploaded_config_to_editor(p), "upload"),
+                                     inputs=[config_upload], outputs=[config_editor, config_source])
+                config_editor.input(lambda: "editor", outputs=[config_source], queue=False)
                 save_btn.click(_save_config, inputs=[config_editor, save_path_box], outputs=[save_log])
-                provider.change(
-                    _provider_ui_state,
-                    inputs=[provider, api_base, model_name],
-                    outputs=[api_base, api_key, model_name, model_hint],
-                )
-                run_evt = run_btn.click(
-                    _unified_run,
-                    inputs=[
-                        runs_dir_text, tasks_root_box, config_editor, config_upload, config_picker,
-                        config_source, mode, max_workers, resume, job_timeout, force, logger_override,
-                        provider, api_base, api_key, model_name,
-                    ],
-                    outputs=[run_log, last_run_id],
-                )
-                run_evt.then(
-                    _latest_run_view,
-                    inputs=[runs_dir_text],
-                    outputs=[latest_summary, latest_results],
-                )
-                stop_btn.click(lambda: "Use notebook interrupt to stop current process.", outputs=[run_log])
-                bench_selector.change(
-                    _discover_tasks_for_ui, inputs=[tasks_root_box, bench_selector], outputs=[discovery_output, selected_tasks]
-                )
-                refresh_latest_btn.click(_latest_run_view, inputs=[runs_dir_text], outputs=[latest_summary, latest_results])
-                demo.load(
-                    _init_launch_state,
-                    inputs=[tasks_root_box, bench_selector, configs_dir_box, provider, api_base, model_name],
-                    outputs=[
-                        discovery_output,
-                        selected_tasks,
-                        selected_trainers,
-                        config_picker,
-                        config_editor,
-                        api_base,
-                        api_key,
-                        model_name,
-                        model_hint,
-                    ],
-                )
+                provider.input(_provider_ui_state, inputs=[provider, api_base, model_name],
+                               outputs=[api_base, api_key, model_name, model_hint])
+                launch_inputs = [runs_dir_text, tasks_root_box, config_editor, config_upload, config_picker,
+                                 config_source, mode, max_workers, resume, job_timeout, force, logger_override,
+                                 provider, api_base, api_key, model_name, override_llm]
+                # Keep server state inside a tab. Gradio duplicates labels for non-tab siblings.
+                from trace_bench.ui.interactive import session_tabs
 
-            # ========== TAB 2: Browse Runs ==========
+                tabs = session_tabs(gr, demo, launch_inputs, [config_editor, config_source], api_key, session_setup,
+                                    review_gate, poll_seconds, "Human review" in dict(tabs_to_add))
+                gr.on(triggers=[widget.change for widget in launch_inputs], fn=lambda: None, outputs=[plan], queue=False)
+                preview_btn.click(_preview_run, inputs=launch_inputs, outputs=[plan])
+                run_evt = run_btn.click(_unified_run, inputs=launch_inputs, outputs=[run_log, last_run_id])
+                run_evt.then(lambda: "", outputs=[api_key])
+                run_evt.then(_after_run, inputs=[runs_dir_text, last_run_id, run_selector],
+                             outputs=[run_selector, latest])
+
             with gr.Tab("Browse Runs"):
-                runs_dir_text_b = gr.Textbox(value=initial_runs_dir, label="runs_dir")
-                with gr.Row():
-                    refresh_btn = gr.Button("Refresh runs")
-                    _initial_run_choices = [(r.label or r.run_id, str(r.run_dir)) for r in discover_runs(initial_runs_dir)]
-                    _initial_run_value = _initial_run_choices[0][1] if _initial_run_choices else None
-                    run_selector = gr.Dropdown(
-                        choices=_initial_run_choices,
-                        value=_initial_run_value,
-                        label="Select run from list",
-                    )
-
                 with gr.Accordion("Config & metadata", open=False):
                     config_box = gr.Code(label="config.snapshot.yaml", language="yaml")
                     env_box = gr.Code(label="env.json", language="json")
@@ -1145,123 +1192,76 @@ def build_ui(
                     trainer_filter = gr.Dropdown(choices=[""], value="", label="trainer_id (exact)")
                     task_filter = gr.Dropdown(choices=[""], value="", label="task_id (exact)")
 
-                results_df = gr.Dataframe(label="results.csv (filtered)")
-                leaderboard_df = gr.Dataframe(label="leaderboard.csv")
+                results_df = gr.Dataframe(label="All jobs · filtered", interactive=False)
+                leaderboard_df = gr.Dataframe(label="Leaderboard · full run, best seed per configuration", interactive=False)
 
-                gr.Markdown("#### TensorBoard")
-                tb_cmd = gr.Textbox(label="TensorBoard command", lines=2)
-                with gr.Row():
+                with gr.Accordion("TensorBoard", open=False):
+                    tb_cmd = gr.Textbox(label="TensorBoard command", lines=2, interactive=False)
                     tb_launch_btn = gr.Button("Start TensorBoard + show URL/command")
-                    tb_launch_log = gr.Textbox(label="TensorBoard status", lines=2)
+                    tb_launch_log = gr.Textbox(label="TensorBoard status", lines=2, interactive=False)
 
-                gr.Markdown("#### Resume selected run")
-                with gr.Row():
-                    resume_new_id = gr.Checkbox(
-                        value=False,
-                        label="Create new run_id (uncheck to resume in-place)",
-                    )
-                    resume_tasks_root = gr.Textbox(
-                        value=initial_tasks_root, label="tasks_root for resume",
-                    )
-                with gr.Row():
-                    resume_btn = gr.Button("Resume selected run", variant="primary")
-                    resume_log = gr.Textbox(label="Resume log", lines=2)
+                with gr.Accordion("Resume the selected configuration", open=False):
+                    gr.Markdown("Uses the saved mode, model and settings. Real runs can incur charges. "
+                                "The shared task root is set under Launch Run.")
+                    resume_new_id = gr.Checkbox(value=False, label="Create a new run instead of resuming in place")
+                    resume_btn = gr.Button("Resume selected run")
+                    resume_log = gr.Textbox(label="Resume log", lines=2, interactive=False)
                     resume_run_id = gr.Textbox(label="Resumed run_id", interactive=False)
+                    resumed = gr.HTML()
 
-                # Wire browse callbacks
-                refresh_btn.click(_refresh_runs, inputs=[runs_dir_text_b], outputs=[run_selector])
-                run_selector.change(
-                    _load_and_filter,
-                    inputs=[runs_dir_text_b, run_selector, suite_filter, status_filter, trainer_filter, task_filter],
-                    outputs=[
-                        config_box,
-                        results_df,
-                        env_box,
-                        summary_box,
-                        manifest_box,
-                        tb_cmd,
-                        leaderboard_df,
-                        files_index_box,
-                        suite_filter,
-                        status_filter,
-                        trainer_filter,
-                        task_filter,
-                    ],
-                )
-                for widget in (suite_filter, status_filter, trainer_filter, task_filter):
-                    widget.change(
-                        _load_and_filter,
-                        inputs=[runs_dir_text_b, run_selector, suite_filter, status_filter, trainer_filter, task_filter],
-                        outputs=[
-                            config_box,
-                            results_df,
-                            env_box,
-                            summary_box,
-                            manifest_box,
-                            tb_cmd,
-                            leaderboard_df,
-                            files_index_box,
-                            suite_filter,
-                            status_filter,
-                            trainer_filter,
-                            task_filter,
-                        ],
-                    )
+                shared = [runs_dir_text, run_selector]
+                filters = [suite_filter, status_filter, trainer_filter, task_filter]
+                browse = [config_box, results_df, env_box, summary_box, manifest_box, tb_cmd, leaderboard_df,
+                          files_index_box, *filters]
+                for event in (run_selector.change, demo.load):
+                    event(_load_and_filter, inputs=shared, outputs=browse)
+                for widget in filters:
+                    widget.input(_load_and_filter, inputs=shared + filters, outputs=browse)
 
                 tb_launch_btn.click(
-                    lambda selected_run, d: _try_launch_tensorboard(str(Path(selected_run) if selected_run else Path(d))),
-                    inputs=[run_selector, runs_dir_text_b],
-                    outputs=[tb_launch_log],
+                    lambda selected: _try_launch_tensorboard(selected) if selected else "Select a run first.",
+                    inputs=[run_selector], outputs=[tb_launch_log],
                 )
-
                 resume_btn.click(
-                    _resume_run,
-                    inputs=[runs_dir_text_b, resume_tasks_root, run_selector, resume_new_id],
+                    _resume_run, inputs=[runs_dir_text, tasks_root_box, run_selector, resume_new_id],
                     outputs=[resume_log, resume_run_id],
-                )
+                ).then(_after_run, inputs=[runs_dir_text, resume_run_id, run_selector, resume_new_id],
+                       outputs=[run_selector, resumed])
 
-            # ========== TAB 3: Job Inspector ==========
             with gr.Tab("Job Inspector"):
-                runs_dir_text_j = gr.Textbox(value=initial_runs_dir, label="runs_dir")
-                with gr.Row():
-                    refresh_runs_j_btn = gr.Button("Refresh runs")
-                    run_selector_j = gr.Dropdown(
-                        choices=[(r.label or r.run_id, str(r.run_dir)) for r in discover_runs(initial_runs_dir)],
-                        label="Select run from list",
-                    )
-                load_jobs_btn = gr.Button("Load job list")
-                job_selector = gr.Dropdown(choices=[], label="Select job from list")
+                job_selector = gr.Dropdown(choices=[], label="Job · task, trainer, seed and ID")
+                evidence = gr.JSON(label="Evaluation and selection")
+                with gr.Accordion("Per-example scores, paired statistics and checks", open=False):
+                    evaluation = gr.JSON(label="evaluation.json")
+                with gr.Accordion("Initial, best and final states", open=False):
+                    initial_state = gr.Code(label="initial_state.yaml", language="yaml")
+                    best_state = gr.Code(label="best_state.yaml", language="yaml")
+                    final_state = gr.Code(label="final_state.yaml", language="yaml")
+                    state_history = gr.Code(label="state_history.jsonl (tail)", language="json")
+                    initial_state_json = gr.Code(label="initial_state.json (raw)", language="json")
+                with gr.Accordion("Raw results and diagnostics", open=False):
+                    job_dir = gr.Textbox(label="job_dir", interactive=False)
+                    tb_dir = gr.Textbox(label="tb_dir", interactive=False)
+                    job_meta = gr.Code(label="job_meta.json", language="json")
+                    job_results = gr.Code(label="results.json", language="json")
+                    events_head = gr.Code(label="events.jsonl (head)", language="json")
+                    stdout_tail = gr.Textbox(label="stdout.log (tail)", lines=14, max_lines=30, interactive=False)
 
-                job_dir = gr.Textbox(label="job_dir", interactive=False)
-                job_meta = gr.Code(label="job_meta.json", language="json")
-                job_results = gr.Code(label="results.json", language="json")
-                events_head = gr.Code(label="events.jsonl (head)", language="json")
-                stdout_tail = gr.Textbox(label="stdout.log (tail)", lines=14, max_lines=30, interactive=False)
-                initial_state = gr.Code(label="initial_state.yaml", language="yaml")
-                best_state = gr.Code(label="best_state.yaml", language="yaml")
-                final_state = gr.Code(label="final_state.yaml", language="yaml")
-                state_history = gr.Code(label="state_history.jsonl (tail)", language="json")
-                initial_state_json = gr.Code(label="initial_state.json (raw)", language="json")
-                tb_dir = gr.Textbox(label="tb_dir", interactive=False)
+                job_outputs = [job_dir, job_meta, job_results, events_head, tb_dir, stdout_tail, initial_state,
+                               best_state, final_state, state_history, initial_state_json, evidence, evaluation]
+                for event in (run_selector.change, demo.load):
+                    event(_load_jobs, inputs=shared, outputs=[job_selector, *job_outputs])
+                job_selector.input(_load_job, inputs=[*shared, job_selector], outputs=job_outputs)
 
-                refresh_runs_j_btn.click(_refresh_runs, inputs=[runs_dir_text_j], outputs=[run_selector_j])
-                runs_dir_text_j.change(_refresh_runs, inputs=[runs_dir_text_j], outputs=[run_selector_j])
-                run_selector_j.change(_load_jobs, inputs=[runs_dir_text_j, run_selector_j], outputs=[job_selector])
-                load_jobs_btn.click(_load_jobs, inputs=[runs_dir_text_j, run_selector_j], outputs=[job_selector])
-                job_selector.change(
-                    _load_job,
-                    inputs=[runs_dir_text_j, run_selector_j, job_selector],
-                    outputs=[job_dir, job_meta, job_results, events_head, tb_dir, stdout_tail, initial_state, best_state, final_state, state_history, initial_state_json],
-                )
-
-            # ========== TAB 4: Compare (seeds spread, Pareto, paired, warnings) ==========
             with gr.Tab("Compare"):
-                from trace_bench.ui.compare import build_compare_tab
-
-                build_compare_tab(gr, tab_ctx)
+                build_compare_tab(gr, tab_ctx, run_selector, demo, runs_dir_text)
 
             # ========== Extra tabs (register_ui_tab / entry points) ==========
-            demo.trace_bench_failed_tabs = _build_extra_tabs(gr, tabs_to_add, tab_ctx)
+            if session_setup is not None:
+                # An embedded runner and its gate must never be split by an old notebook registration.
+                tabs_to_add = [(title, fn) for title, fn in tabs_to_add if title not in tabs]
+            tabs.update(tabs_to_add)
+            demo.trace_bench_failed_tabs = _build_extra_tabs(gr, list(tabs.items()), tab_ctx)
             demo.trace_bench_extra_tabs = [title for title, _ in tabs_to_add]
 
         # MLflow status
@@ -1269,7 +1269,7 @@ def build_ui(
             import mlflow  # noqa: F401
             mlflow_uri = os.environ.get("MLFLOW_TRACKING_URI", "")
             if mlflow_uri:
-                gr.Markdown(f"**MLflow** detected (tracking URI: `{mlflow_uri}`). Mirroring enabled.")
+                gr.Markdown("**MLflow** mirroring enabled.")
             else:
                 gr.Markdown("**MLflow** installed but `MLFLOW_TRACKING_URI` not set. Mirroring disabled.")
         except Exception:

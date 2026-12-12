@@ -6,15 +6,20 @@ Gradio; :func:`build_compare_tab` only wires them to widgets.
 from __future__ import annotations
 
 import json
+from html import escape
+from os.path import commonpath
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from trace_bench.results import aggregate_results, pareto_front
-from trace_bench.ui.discovery import _read_csv, _read_json
+from trace_bench.results import _num, aggregate_results, pareto_front
+from trace_bench.ui.discovery import _read_csv, _read_json, run_choices
 
 __all__ = [
     "load_job_rows",
     "numeric_columns",
+    "gain_chart",
+    "gain_rows",
+    "job_choices",
     "pareto_rows",
     "paired_jobs",
     "warning_rows",
@@ -25,14 +30,6 @@ _BASE_NUMERIC = ("score_val", "score_test", "score_val_initial", "score_val_fina
                  "time_seconds", "total_tokens", "prompt_tokens", "completion_tokens")
 
 
-def _num(v: Any) -> Optional[float]:
-    try:
-        f = float(v)
-    except (TypeError, ValueError):
-        return None
-    return f if f == f and abs(f) != float("inf") else None
-
-
 def load_job_rows(run_dir: str | Path) -> List[Dict[str, Any]]:
     """results.csv rows joined with per-job metrics (``metric:<name>``) and warnings."""
     run = Path(run_dir)
@@ -41,16 +38,23 @@ def load_job_rows(run_dir: str | Path) -> List[Dict[str, Any]]:
     for r in rows:
         row = dict(r)
         meta = _read_json(run / "jobs" / str(r.get("job_id")) / "job_meta.json")
-        sel = meta.get("selection") or {}
-        chosen = sel.get("chosen", "final")
-        for name, v in (meta.get(f"metrics_val_{chosen}") or {}).items():
+        sel = meta.get("selection")
+        sel = sel if isinstance(sel, dict) else {}
+        chosen = sel.get("chosen")
+        row["selected"] = chosen if chosen in ("initial", "final") else ""
+        for state in ("initial", "final"):
+            key = f"metrics_val_{state}"
+            row[key] = meta[key] if isinstance(meta.get(key), dict) else {}
+        for name, v in row.get(f"metrics_val_{row['selected'] or 'final'}", {}).items():
             row[f"metric:{name}"] = v
-        row["warnings"] = len(meta.get("warnings") or [])
-        row["selection"] = sel.get("rule", "")
-        if "params" in meta and "variant" not in row:
+        warnings = meta.get("warnings")
+        row["warnings"] = len(warnings) if isinstance(warnings, list) else 0
+        row["selection"] = sel["rule"] if isinstance(sel.get("rule"), str) else ""
+        if isinstance(meta.get("params"), dict) and "variant" not in row:
             from trace_bench.results import variant_label
 
-            row["variant"] = variant_label(meta.get("params"), meta.get("eval_kwargs"))
+            options = meta.get("eval_kwargs")
+            row["variant"] = variant_label(meta["params"], options if isinstance(options, dict) else None)
         out.append(row)
     return out
 
@@ -61,6 +65,87 @@ def numeric_columns(rows: Sequence[Dict[str, Any]]) -> List[str]:
     return cols + extra
 
 
+def job_choices(rows: Sequence[Dict[str, Any]]) -> List[Tuple[str, str]]:
+    """Identify jobs by experiment and seed while keeping the artifact ID as the value."""
+    return [(f"{r.get('task_id')} · {r.get('trainer_id')} · seed {r.get('seed')} · {r['job_id']}", str(r["job_id"]))
+            for r in rows if r.get("job_id")]
+
+
+def gain_rows(run: str, others: Sequence[str] = ()) -> List[Dict[str, Any]]:
+    """Keep provenance even when runs share a basename, job IDs or seeds."""
+    if not run:
+        return []
+    paths = list(dict.fromkeys(Path(p).resolve() for p in (run, *(others or []))))
+    if len(paths) == 1:
+        return load_job_rows(paths[0])
+    root = Path(commonpath(paths))
+    return [{**row, "run_label": str(path.relative_to(root))} for path in paths for row in load_job_rows(path)]
+
+
+def gain_chart(
+    rows: Sequence[Dict[str, Any]], metric: str = "score_val_final", lower_is_better: bool = False,
+    task: str = "",
+) -> str:
+    """Plot signed within-job changes, scaling bars separately for each task and evaluation split."""
+    pairs = []
+    scales: Dict[tuple, float] = {}
+    excluded = 0
+    component = metric.startswith("metric:")
+    for row in rows:
+        if task and row.get("task_id") != task:
+            continue
+        if component:
+            name = metric.removeprefix("metric:")
+            a = _num((row.get("metrics_val_initial") or {}).get(name))
+            b = _num((row.get("metrics_val_final") or {}).get(name))
+        else:
+            a = _num(row.get("score_val_initial"))
+            b = _num(row.get(metric)) if metric in {"score_val_final", "score_val"} else None
+        if row.get("status") != "ok" or a is None or b is None or _num(b - a) is None:
+            excluded += 1
+            continue
+        delta = a - b if component and lower_is_better else b - a
+        group = (row.get("task_id"), row.get("evaluation_split"), row.get("selection"))
+        pairs.append((group, row, a, b, delta))
+        scales[group] = max(scales.get(group, 0), abs(delta))
+    if not pairs:
+        return f"<p>No comparable initial and end values. {excluded} excluded.</p>"
+    target = "retained" if metric == "score_val" else "final"
+    out = [
+        f"<p><strong>{len(pairs)} {'job' if len(pairs) == 1 else 'jobs'}</strong> · {excluded} excluded · "
+        f"{escape(metric.removeprefix('metric:')) if component else 'Score'} · {'lower' if component and lower_is_better else 'higher'} is better. "
+        "Each task, split and rule has its own scale.</p>",
+        '<div style="overflow:auto;max-height:480px"><table class="tb-gain"><thead><tr>',
+        f"<th>Problem / split</th><th>Trainer · seed</th><th>Initial → {target}</th>"
+        "<th>Gain</th><th>Retained</th><th>Test score</th><th>Tokens</th></tr></thead><tbody>",
+    ]
+    for group, row, a, b, delta in sorted(pairs, key=lambda pair: str(pair[0])):
+        width = abs(delta) / (scales[group] or 1) * 50
+        left = 50 if delta >= 0 else 50 - width
+        color = "#0e9486" if delta >= 0 else "#d97706"
+        task_id, split, rule = group
+        name = f"{row.get('trainer_id')} · seed {row.get('seed')}"
+        if row.get("run_label"):
+            name = f"{row['run_label']} · {name}"
+        detail = " · ".join(str(row[k]) for k in ("job_id", "llm_model", "variant", "resolved_trainer") if row.get(k))
+        scope = str(row.get("token_scope") or "").replace("_", " ")
+        rule = str(rule or "").removeprefix("objective_config:").replace("_", " ")
+        test = _num(row.get("score_test"))
+        tokens = _num(row.get("total_tokens"))
+        out.append(
+            f"<tr><td><strong>{escape(str(task_id))}</strong><br>{escape(str(split or 'unknown split'))}</td>"
+            f"<td><details><summary>{escape(name)}</summary>{escape(detail)}</details></td>"
+            f'<td data-label="Initial → {target}">{a:.5g} → {b:.5g}</td>'
+            f'<td data-label="Gain"><strong>{delta:+.5g}</strong><div class="tb-axis" aria-hidden="true">'
+            f'<div style="background:{color};margin-left:{left:.3f}%;width:{width:.3f}%;height:8px"></div></div></td>'
+            f"<td data-label='Retained'>{escape(str(row.get('selected') or '—'))}<br>{escape(str(rule or ''))}</td>"
+            f"<td data-label='Test score'>{format(test, '.5g') if test is not None else '—'}</td>"
+            f"<td data-label='Tokens'>{format(tokens, ',.0f') if tokens is not None else '—'}<br>"
+            f"{escape(scope)}</td></tr>"
+        )
+    return "".join(out) + "</tbody></table></div>"
+
+
 def pareto_rows(
     rows: Sequence[Dict[str, Any]],
     metrics: Sequence[str],
@@ -68,10 +153,13 @@ def pareto_rows(
     only_ok: bool = True,
 ) -> List[Dict[str, Any]]:
     """Rows annotated with ``on_front``; front first, then by the first metric."""
+    if not metrics:
+        return []
     pool = [r for r in rows if not only_ok or str(r.get("status")) == "ok"]
     groups: dict[tuple, list[int]] = {}
     for i, row in enumerate(pool):
-        group = (row.get("task_id"), row.get("evaluation_split"), row.get("selection"),
+        scope = row.get("token_scope") if any(m.endswith("_tokens") for m in metrics) else None
+        group = (row.get("task_id"), row.get("evaluation_split"), row.get("selection"), scope,
                  json.dumps(row.get("eval_kwargs"), sort_keys=True))
         groups.setdefault(group, []).append(i)
     front = {
@@ -80,7 +168,7 @@ def pareto_rows(
     }
     out = []
     for i, r in enumerate(pool):
-        rec = {k: r.get(k) for k in ("job_id", "task_id", "trainer_id", "seed", "status", "evaluation_split", "selection")}
+        rec = {k: r.get(k) for k in ("job_id", "task_id", "trainer_id", "seed", "status", "evaluation_split", "selection", "token_scope")}
         rec.update({m: r.get(m) for m in metrics})
         rec["on_front"] = i in front
         out.append(rec)
@@ -100,6 +188,8 @@ def paired_jobs(run_dir: str | Path, job_a: str, job_b: str, split: str = "val_f
     """Compare B against A on matching examples from the same task and split."""
     from trace_bench.stats import paired_evaluations
 
+    if job_a == job_b or split not in {"val_initial", "val_final", "test"}:
+        return {"error": "Select two different jobs and an evaluation split."}
     run = Path(run_dir)
     meta_a = _read_json(run / "jobs" / job_a / "job_meta.json")
     meta_b = _read_json(run / "jobs" / job_b / "job_meta.json")
@@ -127,7 +217,12 @@ def warning_rows(run_dir: str | Path) -> List[Dict[str, Any]]:
         return out
     for job in sorted(p for p in jobs.iterdir() if p.is_dir()):
         meta = _read_json(job / "job_meta.json")
-        for w in meta.get("warnings") or []:
+        warnings = meta.get("warnings")
+        if not isinstance(warnings, list):
+            continue
+        for w in warnings:
+            if not isinstance(w, dict):
+                continue
             detail = {k: v for k, v in w.items() if k != "check"}
             out.append({"job_id": job.name, "task_id": meta.get("task_id"), "trainer_id": meta.get("trainer_id"),
                         "check": w.get("check"), "detail": json.dumps(detail, sort_keys=True, default=str)[:300]})
@@ -139,60 +234,100 @@ def _table(rows: List[Dict[str, Any]], columns: Optional[List[str]] = None) -> T
     return cols, [[r.get(c) for c in cols] for r in rows]
 
 
-def build_compare_tab(gr: Any, ctx: Any) -> None:
-    """Gradio widgets for the Compare tab (called inside ``with gr.Tab(...)``)."""
-    from trace_bench.ui.discovery import discover_runs
+def build_compare_tab(gr: Any, ctx: Any, run_sel: Any = None, demo: Any = None, folder: Any = None) -> None:
+    """Compare evaluation evidence for the same run used in Browse and Job Inspector."""
+    if run_sel is None:
+        folder = gr.Textbox(value=ctx.runs_dir, label="runs_dir")
+        run_sel = gr.Dropdown(choices=run_choices(ctx.runs_dir), label="Run")
+        gr.Button("Refresh runs").click(
+            lambda root: gr.Dropdown(choices=run_choices(root), value=None),
+            inputs=[folder], outputs=[run_sel],
+        )
 
-    gr.Markdown(
-        "Spread over seeds (ok jobs only), separate Pareto fronts by task, split and evaluation settings, "
-        "paired per-example comparison of two jobs, and the warnings recorded per job."
-    )
-    runs_dir = gr.Textbox(value=ctx.runs_dir, label="runs_dir")
-    run_sel = gr.Dropdown(choices=[(r.label or r.run_id, str(r.run_dir)) for r in discover_runs(ctx.runs_dir)],
-                          label="Run")
-    refresh = gr.Button("Refresh runs")
-    agg = gr.Dataframe(label="Spread over seeds (aggregate)", interactive=False)
+    gr.Markdown("### Optimization gains\nFinal shows the last evaluated state. Retained shows the state selected by "
+                "the run's rule. Test scores are independent. Expand a trainer for its model, variant and job ID.")
+    scores = [("Final score", "score_val_final"), ("Retained score", "score_val")]
     with gr.Row():
-        metrics = gr.Dropdown(choices=[], multiselect=True, label="Pareto metrics (2+)")
-        minimize = gr.Dropdown(choices=[], multiselect=True, label="Lower is better")
-    pareto_btn = gr.Button("Compute Pareto front")
-    pareto = gr.Dataframe(label="Pareto fronts by task and evaluation settings (on_front first)", interactive=False)
-    with gr.Row():
-        job_a = gr.Dropdown(choices=[], label="Job A (baseline)")
-        job_b = gr.Dropdown(choices=[], label="Job B")
-        split = gr.Dropdown(choices=["val_final", "val_initial", "test"], value="val_final", label="Split")
-    paired_btn = gr.Button("Paired comparison (B - A)")
-    paired = gr.JSON(label="Paired comparison")
-    warns = gr.Dataframe(label="Warnings (split overlap, candidate checks, trainer fallback)", interactive=False)
+        extra = gr.Dropdown(choices=[], multiselect=True, label="Additional runs · chart only")
+        problem = gr.Dropdown(label="Problem", choices=[("All problems", "")], value="")
+        metric = gr.Dropdown(label="Change from initial", choices=scores, value="score_val_final")
+        lower = gr.Checkbox(label="Lower is better for this component", visible=False)
+    chart = gr.HTML()
+    with gr.Accordion("Spread over seeds and warnings", open=False):
+        gr.Markdown("Gain here uses final minus initial. Token sums include unsuccessful jobs.")
+        agg = gr.Dataframe(label="Aggregate by configuration", interactive=False)
+        warns = gr.Dataframe(label="Warnings", interactive=False)
+    with gr.Accordion("Pareto fronts", open=False):
+        with gr.Row():
+            metrics = gr.Dropdown(choices=[], multiselect=True, label="Pareto metrics (2+)")
+            minimize = gr.Dropdown(choices=[], multiselect=True, label="Lower is better")
+        pareto_btn = gr.Button("Compute Pareto front")
+        pareto = gr.Dataframe(label="Front by task, split and settings. Missing objectives are off the front.",
+                              interactive=False)
+    with gr.Accordion("Paired comparison on matching examples", open=False):
+        with gr.Row():
+            job_a = gr.Dropdown(choices=[], label="Job A (baseline)")
+            job_b = gr.Dropdown(choices=[], label="Job B")
+            split = gr.Dropdown(choices=["val_final", "val_initial", "test"], value="val_final", label="Split")
+        paired_btn = gr.Button("Compare B − A")
+        paired = gr.JSON(label="Paired comparison")
 
-    def _refresh(rd):
-        return gr.Dropdown(choices=[(r.label or r.run_id, str(r.run_dir)) for r in discover_runs(rd)])
+    def _chart_controls(rows: List[Dict[str, Any]]) -> tuple:
+        """Reset the task, direction and metric together when the comparison set changes."""
+        problems = sorted({r["task_id"] for r in rows if r.get("task_id")})
+        components = sorted({k for r in rows for k in r["metrics_val_initial"].keys() & r["metrics_val_final"].keys()
+                             if _num(r["metrics_val_initial"][k]) is not None and _num(r["metrics_val_final"][k]) is not None})
+        return (gr.Dropdown(choices=[("All problems", "")] + [(p, p) for p in problems], value=""),
+                gr.Dropdown(choices=scores + [(f"{k} · final", f"metric:{k}") for k in components],
+                            value="score_val_final"),
+                gr.Checkbox(visible=False, value=False), gain_chart(rows))
 
-    def _load(run_dir):
-        if not run_dir:
-            return None, gr.Dropdown(choices=[]), gr.Dropdown(choices=[]), gr.Dropdown(choices=[]), gr.Dropdown(choices=[]), None
-        rows = load_job_rows(run_dir)
+    def _load(run_dir: str, root: str) -> tuple:
+        """Reset dependent results and pick controls from the new run only."""
+        rows = load_job_rows(run_dir) if run_dir else []
         cols, data = _table(aggregate_results(rows))
         num = numeric_columns(rows)
-        ids = [str(r.get("job_id")) for r in rows]
-        wc, wd = _table(warning_rows(run_dir))
+        ids = job_choices([r for r in rows if r.get("status") == "ok"])
+        wc, wd = _table(warning_rows(run_dir)) if run_dir else ([], [])
         default = [c for c in ("score_val", "total_tokens") if c in num]
-        return ({"headers": cols, "data": data},
+        choices = run_choices(root, run_dir)
+        return ({"headers": cols, "data": data} if cols else None,
                 gr.Dropdown(choices=num, value=default, multiselect=True),
-                gr.Dropdown(choices=num, value=[c for c in default if c != "score_val"], multiselect=True),
-                gr.Dropdown(choices=ids, value=ids[0] if ids else None),
-                gr.Dropdown(choices=ids, value=ids[1] if len(ids) > 1 else None),
-                {"headers": wc, "data": wd} if wc else None)
+                gr.Dropdown(choices=default, value=[c for c in default if c != "score_val"], multiselect=True),
+                gr.Dropdown(choices=ids, value=ids[0][1] if ids else None),
+                gr.Dropdown(choices=ids, value=ids[1][1] if len(ids) > 1 else None),
+                {"headers": wc, "data": wd} if wc else None,
+                gr.Dropdown(choices=choices, value=[], multiselect=True), *_chart_controls(rows), None, None)
 
-    def _pareto(run_dir, ms, mins):
+    def _pareto(run_dir: str, ms: List[str], mins: List[str]) -> Optional[Dict[str, Any]]:
+        """Compute only on the current objectives."""
         if not run_dir or not ms or len(ms) < 2:
-            return None
-        rows = pareto_rows(load_job_rows(run_dir), ms, mins or [])
-        cols, data = _table(rows)
-        return {"headers": cols, "data": data}
+            raise gr.Error("Select a run and at least two metrics.")
+        cols, data = _table(pareto_rows(load_job_rows(run_dir), ms, mins or []))
+        return {"headers": cols, "data": data} if cols else None
 
-    refresh.click(_refresh, inputs=[runs_dir], outputs=[run_sel])
-    run_sel.change(_load, inputs=[run_sel], outputs=[agg, metrics, minimize, job_a, job_b, warns])
+    def _plot(rd: str, others: List[str], selected: str, down: bool, task: str) -> str:
+        """Read the selected run when the user requests a different view."""
+        return gain_chart(gain_rows(rd, others), selected or "score_val_final", down, task)
+
+    chart_outputs = [problem, metric, lower, chart]
+    outputs = [agg, metrics, minimize, job_a, job_b, warns, extra, *chart_outputs, pareto, paired]
+    run_sel.change(_load, inputs=[run_sel, folder], outputs=outputs)
+    if demo is not None:
+        demo.load(_load, inputs=[run_sel, folder], outputs=outputs)
+    extra.input(lambda rd, more: _chart_controls(gain_rows(rd, more)), inputs=[run_sel, extra],
+                outputs=chart_outputs)
+    plot_inputs = [run_sel, extra, metric, lower, problem]
+    metric.input(lambda m: gr.Checkbox(visible=bool(m and m.startswith("metric:")), value=False),
+                 inputs=[metric], outputs=[lower]).then(_plot, inputs=plot_inputs, outputs=[chart])
+    for control in (problem, lower):
+        control.input(_plot, inputs=plot_inputs, outputs=[chart])
+    metrics.input(lambda ms, mins: (gr.Dropdown(choices=ms or [], value=[v for v in mins or [] if v in (ms or [])],
+                                              multiselect=True), None),
+                  inputs=[metrics, minimize], outputs=[minimize, pareto])
+    minimize.input(lambda: None, outputs=[pareto])
+    for control in (job_a, job_b, split):
+        control.input(lambda: None, outputs=[paired])
     pareto_btn.click(_pareto, inputs=[run_sel, metrics, minimize], outputs=[pareto])
-    paired_btn.click(lambda rd, a, b, s: paired_jobs(rd, a, b, s) if rd and a and b else {},
+    paired_btn.click(lambda rd, a, b, s: paired_jobs(rd, a, b, s) if rd and a and b else {"error": "Select two jobs."},
                      inputs=[run_sel, job_a, job_b, split], outputs=[paired])

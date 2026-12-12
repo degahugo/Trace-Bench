@@ -74,6 +74,19 @@ def test_gsm8k_bundle_loads():
 # Unit Tests — guide score_dict
 # ──────────────────────────────────────────────────────────────────────
 
+@pytest.mark.parametrize("seed", [0, 42, 918])
+def test_convex_initial_action_matches_seeded_point(seed: int) -> None:
+    """The first score must describe the reset point, never an invalid-action penalty."""
+    bundle = load_task_bundle("internal:multiobjective_convex", TASKS_ROOT, {"seed": seed})
+    guide = bundle["guide"]
+    initial = bundle["param"].data
+    x, y = map(float, guide.env.prev_x)
+    score = guide.get_score_dict(None, initial)
+    assert score["reg_loss"] == pytest.approx(x * x + y * y)
+    assert score["base_loss"] == pytest.approx((4 - 2.1 * x**2 + x**4 / 3) * x**2 + x * y + (-4 + 4 * y**2) * y**2)
+    assert guide.get_score_dict(None, "invalid")["base_loss"] == 1e6
+
+
 def test_convex_guide_score_dict():
     """ConvexRewardGuide.get_score_dict() returns {base_loss, reg_loss}."""
     bundle = load_task_bundle("internal:multiobjective_convex", TASKS_ROOT)

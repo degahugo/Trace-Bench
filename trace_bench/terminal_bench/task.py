@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 from pathlib import Path
+from string import Formatter
 from typing import Any, Dict, Optional
 import json
 import os
+import re
 import shutil
 import uuid
 
@@ -51,6 +53,29 @@ Rules:
 Every command must include a trailing newline in `keystrokes`. Use an empty
 commands array if you only need to wait or if the task is complete.
 """
+
+
+def _harbor_template(prompt: str) -> str:
+    """Escape literal JSON examples once before Terminus substitutes its two fields."""
+    parts = []
+    end = 0
+    decoder = json.JSONDecoder()
+    for match in re.finditer(r'(?<!\{)\{(?=\s*["}])', prompt):
+        if match.start() < end:
+            continue
+        _, stop = decoder.raw_decode(prompt, match.start())
+        parts.append(prompt[end:match.start()])
+        parts.append(prompt[match.start():stop].replace("{", "{{").replace("}", "}}"))
+        end = stop
+    parts.append(prompt[end:])
+    template = "".join(parts)
+    for _, field, spec, conversion in Formatter().parse(template):
+        if field is not None and (
+            field not in {"instruction", "terminal_state"} or conversion not in (None, "s", "r", "a")
+            or not re.fullmatch(r"(?:.[<^>]|[<^>])?\d*(?:\.\d+)?s?", spec)
+        ):
+            raise ValueError("Invalid Terminus prompt field")
+    return template
 
 
 if trace is not None:
@@ -141,6 +166,11 @@ class TerminalBenchGuide(Guide):  # type: ignore[misc]
                 "Set eval_kwargs.harbor_model or env var HARBOR_MODEL."
             )
 
+        try:
+            prompt_template = _harbor_template(prompt_template)
+        except ValueError:
+            return -1.0, ("Invalid prompt template. Use {instruction} and {terminal_state} as plain fields "
+                          "and double any other literal braces.")
         env_type = self.eval_kwargs.get("harbor_env") or default_env_type()
         dataset = self.eval_kwargs.get("harbor_dataset", DEFAULT_HARBOR_DATASET)
         task_path = self.eval_kwargs.get("harbor_task_path")

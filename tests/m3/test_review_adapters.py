@@ -270,3 +270,34 @@ def test_45_absent_optimize_anything(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setitem(sys.modules, "gepa.optimize_anything", None)
     monkeypatch.setitem(sys.modules, "opto.features.optimize_anything", None)
     assert not next(t for t in registry.discover_trainers() if t.id == "OptimizeAnythingTrainer").available
+
+
+@pytest.mark.parametrize("literal", ['{"commands":[{"duration":0.1}]}', '{"answer":{}}', '{}'])
+def test_terminal_prompt_preserves_json_examples(literal: str, tmp_path: Path) -> None:
+    """Terminus formats the task and state once. Raw JSON in real proposals must stay literal."""
+    guide = terminal.TerminalBenchGuide(eval_kwargs={"harbor_model": "local-check"})
+    guide.set_trace_bench_context(mode="real", artifacts_dir=tmp_path)
+    response = SimpleNamespace(status="ok", score=1.0, cmd=[], stdout="", stderr="", job_result={},
+                               trial_result=None, trajectory_path=None)
+    with patch.object(terminal, "run_harbor_eval", return_value=response) as invoke:
+        for text in (literal, literal.replace("{", "{{").replace("}", "}}")):
+            template = "{instruction} {terminal_state} " + text
+            guide.get_feedback("t", template, None)
+            path = Path(invoke.call_args.kwargs["agent_kwargs"]["prompt_template_path"])
+            assert path.read_text().format(instruction="a", terminal_state="b") == "a b " + literal
+
+
+@pytest.mark.parametrize("bad", ["{typo}", "{instruction", "bad }", "{terminal_state.__class__}"])
+def test_terminal_bad_proposal_gets_feedback_without_dispatch(bad: str) -> None:
+    """Give the optimizer actionable feedback before attempting an invalid Harbor rollout."""
+    guide = terminal.TerminalBenchGuide(eval_kwargs={"harbor_model": "local-check"})
+    guide.set_trace_bench_context(mode="real")
+    with patch.object(terminal, "run_harbor_eval", side_effect=AssertionError("invalid dispatch")):
+        score, feedback = guide.get_feedback("t", bad, None)
+    assert score < 0 and "instruction" in feedback and "terminal_state" in feedback
+
+
+def test_terminal_valid_prompt_templates_unchanged() -> None:
+    """Escaped JSON, ordinary string conversions and the stock prompt already render correctly."""
+    for prompt in (terminal._DEFAULT_PROMPT_TEMPLATE, "{instruction!r} {terminal_state:s}", "plain"):
+        assert terminal._harbor_template(prompt) == prompt

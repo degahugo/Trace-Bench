@@ -223,7 +223,7 @@ class RunSummary:
 # Helper functions
 # ---------------------------------------------------------------------------
 
-def _apply_llm_config(llm_cfg: dict[str, Any], *, mode: str = "real") -> None:
+def _apply_llm_config(llm_cfg: dict[str, Any], *, mode: str = "real", configure_dspy: bool = True) -> None:
     llm_cfg = dict(llm_cfg or {})
     provider = str(llm_cfg.get("provider") or "").lower()
     base_url = str(llm_cfg.get("base_url") or llm_cfg.get("api_base") or "")
@@ -250,7 +250,7 @@ def _apply_llm_config(llm_cfg: dict[str, Any], *, mode: str = "real") -> None:
     # Override via `llm.dspy_model` in the run YAML if you need a different
     # model string for DSPy (e.g. "gemini/gemini-3-flash-preview") vs Trace.
     # If omitted, `llm.model` is used with an auto-added provider prefix.
-    if model and mode == "real":
+    if configure_dspy and model and mode == "real":
         try:
             import dspy as _dspy  # optional dependency
 
@@ -950,6 +950,8 @@ def _select_trainables(
     model: Any,
     include: Optional[List[str]] = None,
     exclude: Optional[List[str]] = None,
+    *,
+    preview: bool = False,
 ) -> Dict[str, Any]:
     """Freeze every trainable parameter not selected; returns what was chosen.
 
@@ -958,7 +960,8 @@ def _select_trainables(
     keeps only the matching parameters trainable; ``exclude`` freezes the
     matching ones. Unknown names, or a selection leaving nothing trainable,
     raise ``ValueError`` so a typo cannot silently run the full search.
-    Parameters that were already frozen stay frozen.
+    Parameters that were already frozen stay frozen. A preview returns the
+    stable labels for setup without mutating the model.
     """
     include = [str(x) for x in (include or [])]
     exclude = [str(x) for x in (exclude or [])]
@@ -971,14 +974,18 @@ def _select_trainables(
     else:
         raise ValueError(f"trainable_params/frozen_params not supported for {type(model).__name__}")
     trainable = [p for p in params if getattr(p, "trainable", False)]
-    from trace_bench.hitl_loop import parameter_names
+    from trace_bench.hitl_loop import _GENERATED_CODE, parameter_names
 
     names = {id(p): str(getattr(p, "name", "") or "") for p in trainable}
     labels = dict(zip(map(id, trainable), parameter_names(trainable)))
 
     def match(p: Any, wanted: List[str]) -> bool:
         """Accept explicit Trace names and stable session labels."""
-        return names[id(p)] in wanted or labels[id(p)] in wanted
+        name = names[id(p)]
+        base = name.split(":", 1)[0]
+        return (name in wanted or labels[id(p)] in wanted
+                or (_GENERATED_CODE.fullmatch(base) is not None and base in wanted
+                    and sum(n.split(":", 1)[0] == base for n in names.values()) == 1))
 
     for label, wanted in (("trainable_params", include), ("frozen_params", exclude)):
         unknown = [w for w in wanted if not any(match(p, [w]) for p in trainable)]
@@ -990,6 +997,8 @@ def _select_trainables(
     # Identity, not ``in``: Trace nodes overload ``==`` (two nodes holding 0.0
     # compare equal), so list membership would freeze nothing.
     keep_ids = {id(p) for p in keep}
+    if preview:
+        return {"trainable": [labels[id(p)] for p in keep]}
     for p in trainable:
         if id(p) not in keep_ids:
             p.trainable = False
