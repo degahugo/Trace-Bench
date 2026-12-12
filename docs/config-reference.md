@@ -19,7 +19,7 @@ seeds: [123]              # List of random seeds. Legacy: single `seed: 123`.
 max_workers: 1            # Parallel job slots. Aliases: n_concurrent, n-concurrent.
 fail_fast: false          # Abort entire run on first job failure.
 resume: auto              # Resume mode: "auto" | "failed" | "none".
-job_timeout: null         # Per-job timeout in seconds. Null = unspecified (CLI applies defaults).
+job_timeout: null         # Per-job timeout in seconds. Null = unspecified (CLI and UI apply defaults).
 
 # --- LLM provider ---
 llm:
@@ -61,14 +61,14 @@ trainers:
 
 | Field | Type | Default | Notes |
 |-------|------|---------|-------|
-| `run_id` | string or null | auto-generated | Format: `YYYYMMDD-HHMMSS-<hash8>` (timestamp + hash) |
+| `run_id` | string or null | auto-generated | `YYYYMMDD-HHMMSS-<hash8>` with a unique suffix on collision. Explicit IDs must be a single path component. |
 | `runs_dir` | string | `"runs"` | Accepts `runs_root` as alias |
-| `mode` | string | `"stub"` | `stub` skips real LLM calls |
-| `seeds` | list[int] | `[123]` | Each seed creates a separate job per task/trainer/variant |
-| `max_workers` | int | `1` | `0` or `1` = sequential execution |
+| `mode` | string | `"stub"` | `stub` requests offline stand-ins. Verify that every adapter in the run supports them. |
+| `seeds` | list[int] | `[123]` | Non-empty list of distinct integers. Each seed creates a separate job per variant. |
+| `max_workers` | int | `1` | Positive integer. Use `1` for sequential execution. |
 | `fail_fast` | bool | `false` | Stop on first failure |
 | `resume` | string | `"auto"` | See Resume Modes below |
-| `job_timeout` | float or null | `null` | Seconds; null = unspecified (CLI defaults to 0 stub / 600 real) |
+| `job_timeout` | float or null | `null` | Seconds; null = unspecified (CLI and UI default to 0 stub / 600 real) |
 | `tags` | list[string] | `[]` | Informational only |
 
 ### Run IDs and `config_hash`
@@ -105,6 +105,11 @@ fields:
 | `logger` | Logger class name (e.g. `TensorboardLogger`) |
 | `logger_kwargs` | Kwargs passed to the logger |
 
+Global `optimizer_kwargs` provide defaults, which each trainer can override. Set
+`eval_kwargs` on tasks and `optimizer_kwargs` on trainers. Placing either in a
+parameter variant is an error. Repeated seeds and equivalent variants that
+would write to the same job directory are rejected.
+
 Global `trainer_kwargs` and LLM4AD-specific knobs (`ps_steps`, `ps_batches`,
 `gepa_iters`, etc.) are merged into every variant as defaults.
 
@@ -114,7 +119,8 @@ trainer. They are part of the job's identity (distinct job ids) and of its
 
 | Key | Effect |
 |-----|--------|
-| `trainable_params` / `frozen_params` | Names of the parameters the trainer may change / must keep (node names with or without the `:N` counter). |
+| `trainable_params` / `frozen_params` | Names of the parameters the trainer may change / must keep (unique base name, exact Trace name or indexed label such as `float[1]` for repeated names). |
+| `allow_trainer_fallback` | Defaults to false. Set true on a GEPA variant to permit ParetobasedPS if native GEPA is unavailable. Check `resolved_trainer` before comparing results. |
 | `feedback_template` | A preset (`raw`, `score_first`, `contrastive`) or a template string the guide's feedback is rendered through; the score is untouched. |
 | `human_feedback` | Replays a recorded human: `{policy, k, replay: <decisions.jsonl>, match: payload.info.id, reuse: true}`. Requests and answers are logged in `jobs/<id>/artifacts/decisions.jsonl`. |
 
@@ -136,11 +142,14 @@ generic dummy LLM: `bundle["stub_llm"]` (agent), `bundle["stub_optimizer_llm"]`
 The `llm` block is consumed by the runner (it sets `OPENAI_API_KEY`, `OPENAI_API_BASE`,
 `TRACE_LITELLM_MODEL`, etc.) **and** by the UI (for defaults and form prefill).
 If you omit this block, the runner relies on environment variables only.
+Use `api_key_env` for the variable name. The runner rejects inline credentials
+before writing a snapshot or starting a job.
 
 ### Job Timeout Defaults
 
 - `job_timeout: null` means "unspecified".
-- CLI defaults are mode-dependent when unspecified:
+- Explicit zero disables the subprocess timeout.
+- The CLI and UI use the following defaults when unspecified.
   - stub mode: 0 (no timeout)
   - real mode: 600 seconds
 - Programmatic usage (`BenchRunner(...)`) uses `None` unless you pass a timeout.
@@ -174,13 +183,17 @@ See `trace_bench/matrix.py` for the `expand_matrix()` implementation.
 
 | Mode | Behavior |
 |------|----------|
-| `auto` | Skip jobs whose `job_meta.json` already has `status: ok`. Re-run everything else. |
-| `failed` | Only re-run jobs with `status: failed`. Skip `ok` and `skipped`. |
-| `none` | Run all jobs unconditionally, overwriting previous results. |
+| `auto` | Reuse successful jobs with matching provenance and intact results, evaluations and state files. Retry incomplete, skipped or failed jobs. |
+| `failed` | Retry failed and timed-out jobs. Reuse verified successes and leave other jobs unexecuted. |
+| `none` | Run all jobs again. Earlier job files move into `attempt-*` subdirectories. |
 
-Resume works by matching `job_id` values. Since job IDs are deterministic,
-the runner can detect which jobs from a prior run correspond to the current
-matrix.
+Set a stable `run_id` to resume. Automatic IDs reserve a fresh directory, even
+for simultaneous launches. Resume checks the mode, model, resolved trainer,
+source and tracked input files for each existing job before replacing run
+metadata. Adding seeds keeps compatible completed jobs. On an identity
+mismatch use a new run ID or explicitly rerun with `--force`. Older outputs
+without completion fingerprints run again in auto mode. Current tables
+contain one row per reported job. The event log retains prior attempts.
 
 ---
 

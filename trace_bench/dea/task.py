@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import inspect
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Sequence
@@ -139,6 +140,8 @@ def build_trace_problem(
     **kwargs: Any,
 ) -> dict[str, Any]:
     """Build a native Trace problem. No evaluation is performed while validating."""
+    if "required_metrics" not in inspect.signature(ObjectiveConfig).parameters:
+        raise RuntimeError("DEA requires OpenTrace with ObjectiveConfig.required_metrics. See docs/dea.md.")
     options = Options(task_id=task_id, **kwargs)
     if weights is None:
         weights = (

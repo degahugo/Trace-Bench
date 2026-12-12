@@ -59,7 +59,7 @@ def test_resume_preserves_run_id(tmp_path):
         cfg = call_args[0][0]  # first positional arg
         assert cfg.run_id == "original-run-001"
         assert cfg.resume == "auto"
-        assert "Resume complete" in log
+        assert "Resume incomplete" in log and "no results" in log
 
 
 def test_resume_with_new_run_id(tmp_path):

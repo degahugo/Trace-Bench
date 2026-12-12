@@ -5,18 +5,20 @@ import inspect
 import json
 from datetime import datetime
 from pathlib import Path
-import sys
 
-from trace_bench.config import load_config
-from trace_bench.matrix import compute_run_id, expand_matrix
+from trace_bench._paths import DEFAULT_TASKS_ROOT
+from trace_bench.config import load_config, default_timeout as _default_timeout
+from trace_bench.matrix import JOB_SETTINGS, compute_run_id, expand_matrix, _stable_hash
 from trace_bench.registry import (
+    _parse_bench,
+    normalize_task_id,
     discover_tasks,
     discover_trainers,
     expand_special_tasks,
     load_task_bundle,
 )
 from trace_bench.resolve import merge_kwargs, resolve_trainer_kwargs
-from trace_bench.runner import BenchRunner, _has_trainables, _resolve_algorithm
+from trace_bench.runner import BenchRunner, _has_trainables, _resolve_algorithm, effective_task, _trainer_resolution
 from trace_bench.artifacts import init_run_dir, write_manifest
 from trace_bench.ui import launch_ui
 
@@ -33,7 +35,7 @@ def cmd_list_trainers(include_all: bool = False) -> int:
     for spec in specs:
         if not include_all and not spec.available:
             continue
-        status = "available" if spec.available else "unavailable"
+        status = "available" if spec.available else ("stub only" if spec.stub_only else "unavailable")
         print(f"{spec.id}\t{status}")
     return 0
 
@@ -41,21 +43,7 @@ def cmd_list_trainers(include_all: bool = False) -> int:
 def _task_in_bench(task_key: str, bench: str | None) -> bool:
     if not bench:
         return True
-    if ":" not in task_key:
-        task_key = f"llm4ad:{task_key}"
-    if "veribench" in bench and task_key.startswith("veribench:"):
-        return True
-    if "trace_examples" in bench and task_key.startswith("trace_examples:"):
-        return True
-    if "internal" in bench and task_key.startswith("internal:"):
-        return True
-    if "llm4ad" in bench and task_key.startswith("llm4ad:"):
-        return True
-    if "hf" in bench and task_key.startswith("hf:"):
-        return True
-    if "dea" in bench and task_key.startswith("dea:"):
-        return True
-    return False
+    return normalize_task_id(task_key).split(":", 1)[0] in _parse_bench(bench)
 
 
 _ALLOWED_TRAINER_KWARGS = {
@@ -82,9 +70,7 @@ _ALLOWED_TRAINER_KWARGS = {
     "gepa_train_bs",
     "gepa_merge_every",
     "gepa_pareto_subset",
-    # LLM4AD pass-through knobs (merged into params_variants by config parser)
-    "optimizer_kwargs",
-    "eval_kwargs",
+    *JOB_SETTINGS,
 }
 
 
@@ -139,20 +125,23 @@ def _normalize_logger_override(raw: str | None) -> str | None:
     print(f"[WARN] Unknown logger override '{name}'. Keeping config/default logger.")
     return None
 
-def _default_timeout(mode: str) -> float:
-    """Mode-based default timeout: stub=0 (in-process), real=600s (10min).
-
-    Stub mode uses DummyLLM which returns instantly, so subprocess
-    isolation adds pure overhead (each child re-imports the full
-    dependency tree).  Real mode talks to an LLM API that can hang,
-    so a 10-minute safety net is applied by default.
-    """
-    return 0.0 if mode == "stub" else 600.0
-
-
 def _validate_trainer_params(trainer, errors: list[str]) -> None:
     allowed_kwargs = _allowed_trainer_kwargs_for(trainer.id)
     for params in trainer.params_variants or [{}]:
+        for key in ("trainable_params", "frozen_params"):
+            if key in params and (not isinstance(params[key], list) or not params[key]
+                                  or not all(isinstance(v, str) and v for v in params[key])):
+                errors.append(f"{key} must name one or more parameters")
+        if "human_feedback" in params:
+            from trace_bench.hitl import replay_policy
+            try:
+                replay_policy(params["human_feedback"])
+            except (TypeError, ValueError) as exc:
+                errors.append(f"Invalid human_feedback settings. {exc}")
+        if "feedback_template" in params and not isinstance(params["feedback_template"], str):
+            errors.append("feedback_template must be a string")
+        if type(params.get("allow_trainer_fallback", False)) is not bool:
+            errors.append("allow_trainer_fallback must be a boolean")
         for key in params.keys():
             if key not in allowed_kwargs:
                 errors.append(f"unknown trainer kwarg '{key}' for {trainer.id}")
@@ -176,15 +165,18 @@ def cmd_validate(
     if runs_dir:
         cfg.runs_dir = runs_dir
     tasks_root = Path(root)
-    cfg.tasks = expand_special_tasks(cfg.tasks, tasks_root)
+    cfg.tasks = expand_special_tasks([t for t in cfg.tasks if _task_in_bench(t.id, bench)], tasks_root)
+    if not cfg.tasks:
+        print("[FAIL] No matching tasks")
+        return 1
     errors = 0
-    if bench:
-        discover_tasks(tasks_root, bench=bench)
     trainers = discover_trainers()
-    trainer_ids = {t.id for t in trainers if t.available}
+    trainer_ids = {t.id for t in trainers if t.available or (cfg.mode == "stub" and t.stub_only)}
     strict_errors: list[str] = []
     for trainer in cfg.trainers:
-        if trainer.id not in trainer_ids:
+        fallback = (trainer.id.startswith("GEPA-") and _trainer_resolution(trainer.id)["compat_fallback"]
+                    and all(p.get("allow_trainer_fallback") is True for p in trainer.params_variants or [{}]))
+        if trainer.id not in trainer_ids and not fallback:
             errors += 1
             print(f"[FAIL] trainer {trainer.id}: not available")
         if strict:
@@ -195,6 +187,7 @@ def cmd_validate(
         errors += len(strict_errors)
 
     bundle_cache: dict[str, dict | None] = {}
+    unavailable: dict[str, tuple[str, str]] = {}
 
     def _bundle_cache_key(task) -> str:
         eval_sig = json.dumps(task.eval_kwargs or {}, sort_keys=True)
@@ -203,21 +196,12 @@ def cmd_validate(
     def _cache_bundle(task, bundle):
         bundle_cache[_bundle_cache_key(task)] = bundle
 
-    def _get_cached_bundle(task):
+    effective = [effective_task(task, trainer.id) for task in cfg.tasks for trainer in cfg.trainers]
+    for task in effective:
         key = _bundle_cache_key(task)
-        if key in bundle_cache:
-            return bundle_cache[key]
-        try:
-            bundle = load_task_bundle(task.id, tasks_root, eval_kwargs=task.eval_kwargs)
-            _cache_bundle(task, bundle)
-        except Exception:
-            bundle_cache[key] = None
-        return bundle_cache.get(key)
-
-    for task in cfg.tasks:
-        task_id = task.id
-        if not _task_in_bench(task_id, bench):
+        if key in bundle_cache or key in unavailable:
             continue
+        task_id = task.id
         try:
             bundle = load_task_bundle(task_id, tasks_root, eval_kwargs=task.eval_kwargs)
             _cache_bundle(task, bundle)
@@ -230,8 +214,10 @@ def cmd_validate(
                         errors += 1
                         print(f"[FAIL] {task_id}: no_trainable_parameters")
         except NotImplementedError as exc:
+            unavailable[key] = ("skipped", str(exc))
             print(f"[SKIP] {task_id}: {exc}")
         except Exception as exc:
+            unavailable[key] = ("failed", f"task_load_error: {exc}")
             errors += 1
             print(f"[FAIL] {task_id}: {exc}")
 
@@ -251,22 +237,14 @@ def cmd_validate(
             print(f"\n  tasks:    {sorted(seen_tasks)}")
             print(f"  trainers: {sorted(seen_trainers)}")
             run_id = compute_run_id(cfg.snapshot())
-            artifacts = init_run_dir(cfg.runs_dir, run_id)
+            artifacts = init_run_dir(cfg.runs_dir, run_id, exclusive=True)
+            run_id = artifacts.run_dir.name
             manifest_jobs = []
             for job in jobs:
-                bundle = _get_cached_bundle(job.task)
-                status_hint = "ok"
-                skip_reason = ""
-                if bundle is None:
-                    try:
-                        bundle = load_task_bundle(job.task_id, tasks_root, eval_kwargs=job.task.eval_kwargs)
-                        _cache_bundle(job.task, bundle)
-                    except NotImplementedError as exc:
-                        status_hint = "skipped"
-                        skip_reason = str(exc)
-                    except Exception as exc:
-                        status_hint = "failed"
-                        skip_reason = f"task_load_error: {exc}"
+                job.task = effective_task(job.task, job.trainer_id)
+                key = _bundle_cache_key(job.task)
+                bundle = bundle_cache.get(key)
+                status_hint, skip_reason = unavailable.get(key, ("ok", ""))
 
                 manifest_jobs.append(
                     {
@@ -296,6 +274,7 @@ def cmd_validate(
                 )
             manifest = {
                 "run_id": run_id,
+                "config_hash": _stable_hash({k: v for k, v in cfg.snapshot().items() if k != "run_id"}, 64),
                 "generated_at": datetime.utcnow().isoformat() + "Z",
                 "jobs": manifest_jobs,
             }
@@ -329,22 +308,22 @@ def cmd_run(
 
     cfg.tasks = expand_special_tasks(cfg.tasks, root)
 
-    # Resolve timeout: CLI flag > config YAML > mode-based default
-    effective_timeout = job_timeout if job_timeout is not None else None
-    if effective_timeout is None and cfg.job_timeout is None:
-        effective_timeout = _default_timeout(cfg.mode)
-
-    runner = BenchRunner(cfg, tasks_root=root, job_timeout=effective_timeout)
+    if job_timeout is not None:
+        cfg.job_timeout = job_timeout
+    if cfg.job_timeout is None:
+        cfg.job_timeout = _default_timeout(cfg.mode)
+    runner = BenchRunner(cfg, tasks_root=root, job_timeout=cfg.job_timeout)
     summary = runner.run(force=force)
     run_dir = Path(cfg.runs_dir) / summary.run_id
-    print(f"Run complete: {summary.run_id}")
+    counts, exit_code = summary.outcome()
+    print(f"Run {summary.run_id} · {counts}")
     print(f"Run dir: {run_dir}")
     print(f"Manifest: {run_dir / Path('meta') / 'manifest.json'}")
     print(f"Results: {run_dir / 'results.csv'}")
     print(f"Summary: {run_dir / 'summary.json'}")
     print(f"Leaderboard: {run_dir / 'leaderboard.csv'}")
     print(f"Files index: {run_dir / 'meta' / 'files_index.json'}")
-    return 0
+    return exit_code
 
 
 def cmd_check(
@@ -374,6 +353,9 @@ def cmd_check(
         try:
             bundle = load_task_bundle(task_id, root, eval_kwargs=eval_kwargs)
             _stub_bundle(bundle, "stub")
+            context = getattr(bundle["guide"], "set_trace_bench_context", None)
+            if callable(context):
+                context(mode="stub")
         except Exception as exc:
             entry["load_error"] = f"{type(exc).__name__}: {exc}"
             report[task_id] = entry
@@ -394,7 +376,7 @@ def cmd_check(
                 tag = "inconclusive"
             probes = {k: v["mean"] for k, v in ms["probes"].items()}
             print(f"[{tag}] {task_id} metric reference={ms['reference_mean']} probes={probes} flagged={ms['flagged']}")
-            problems += 0 if ms["ok"] else 1
+            problems += int(not ms["ok"] or bool(ms["errors"]))
         report[task_id] = entry
     if json_out:
         from trace_bench.artifacts import sanitize_for_json
@@ -412,7 +394,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     list_p = sub.add_parser("list-tasks", help="List discoverable tasks")
-    list_p.add_argument("--root", default="benchmarks/LLM4AD/benchmark_tasks")
+    list_p.add_argument("--root", default=DEFAULT_TASKS_ROOT)
     list_p.add_argument(
         "--bench",
         "--dataset-name",
@@ -426,7 +408,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     val_p = sub.add_parser("validate", help="Validate tasks in config")
     val_p.add_argument("--config", required=True)
-    val_p.add_argument("--root", default="benchmarks/LLM4AD/benchmark_tasks")
+    val_p.add_argument("--root", default=DEFAULT_TASKS_ROOT)
     val_p.add_argument(
         "--bench",
         "--dataset-name",
@@ -439,7 +421,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     run_p = sub.add_parser("run", help="Run a benchmark config")
     run_p.add_argument("--config", required=True)
-    run_p.add_argument("--root", default="benchmarks/LLM4AD/benchmark_tasks")
+    run_p.add_argument("--root", default=DEFAULT_TASKS_ROOT)
     run_p.add_argument("--runs-dir", "--output-dir", dest="runs_dir", default=None)
     run_p.add_argument("--max-workers", "--n-concurrent", dest="max_workers", type=int, default=None)
     run_p.add_argument("--force", action="store_true", help="Re-run all jobs even if results exist")
@@ -452,7 +434,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     chk_p = sub.add_parser("check", help="Sanity-check tasks: split overlap and metric leniency")
     chk_p.add_argument("--task", dest="tasks", action="append", required=True, help="Task id (repeatable)")
-    chk_p.add_argument("--root", default="benchmarks/LLM4AD/benchmark_tasks")
+    chk_p.add_argument("--root", default=DEFAULT_TASKS_ROOT)
     chk_p.add_argument("--eval-kwargs", dest="eval_kwargs", default=None, help="JSON dict passed to the task")
     chk_p.add_argument("--checks", default="split,metric", help="Comma list: split,metric")
     chk_p.add_argument("-n", type=int, default=5, help="Examples used by the metric check")
@@ -462,7 +444,7 @@ def build_parser() -> argparse.ArgumentParser:
     ui_p = sub.add_parser("ui", help="Launch Gradio UI")
     ui_p.add_argument("--runs-dir", default="runs")
     ui_p.add_argument("--tasks-root", default=None, help="Root directory for task discovery")
-    ui_p.add_argument("--share", action="store_true", help="Enable a public Gradio link with access to the runner")
+    ui_p.add_argument("--share", action="store_true", help="Share an authenticated read-only run summary")
     ui_p.add_argument("--port", type=int, default=None, help="Server port for Gradio UI")
 
     return parser

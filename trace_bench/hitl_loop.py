@@ -15,7 +15,9 @@ BenchRunner, whose ``human_feedback`` variant replays this loop's log.
 """
 from __future__ import annotations
 
+import math
 import time
+from collections import Counter
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from trace_bench.hitl import (FeedbackPolicy, HumanFeedbackGuide, HumanGate, SelectionPolicy, choose_candidate)
@@ -28,14 +30,34 @@ def _name(p: Any) -> str:
     return str(getattr(p, "name", "") or "").split(":", 1)[0]
 
 
-def param_values(params: Sequence[Any]) -> Dict[str, Any]:
-    return {_name(p): p.data for p in params}
+def parameter_names(params: Sequence[Any]) -> List[str]:
+    """Disambiguate repeated names by model order, independent of global Trace counters."""
+    bases = [_name(p) for p in params]
+    counts = Counter(bases)
+    seen: Counter[str] = Counter()
+    keys = []
+    for base in bases:
+        keys.append(base if counts[base] == 1 else f"{base}[{seen[base]}]")
+        seen[base] += 1
+    if len(set(keys)) != len(keys):
+        raise ValueError("Parameter names conflict with indexed parameter labels")
+    return keys
 
 
-def set_param_values(params: Sequence[Any], values: Dict[str, Any]) -> None:
-    for p in params:
-        if _name(p) in values:
-            p._data = values[_name(p)]
+def param_values(params: Sequence[Any], labels: Optional[Dict[int, str]] = None) -> Dict[str, Any]:
+    """Snapshot each independently editable parameter."""
+    keys = parameter_names(params) if labels is None else [labels[id(p)] for p in params]
+    return {key: p.data for key, p in zip(keys, params)}
+
+
+def set_param_values(params: Sequence[Any], values: Dict[str, Any], labels: Optional[Dict[int, str]] = None) -> None:
+    """Apply a partial snapshot, refusing ambiguous legacy keys before any write."""
+    keys = parameter_names(params) if labels is None else [labels[id(p)] for p in params]
+    if any(key != _name(p) and _name(p) in values for key, p in zip(keys, params)):
+        raise ValueError("Repeated parameter name requires an indexed target")
+    for key, p in zip(keys, params):
+        if key in values:
+            p._data = values[key]
 
 
 def optimize_with_human(
@@ -53,6 +75,8 @@ def optimize_with_human(
     ledger: Optional[UsageLedger] = None,
     run_role: str = "model_run",
     on_step: Optional[Callable[[Dict[str, Any]], None]] = None,
+    review_final: bool = False,
+    labels: Optional[Dict[int, str]] = None,
     scalarize: Optional[Callable[[Dict[str, float]], float]] = None,
 ) -> Dict[str, Any]:
     """Optimise ``optimizer.parameters`` of ``model`` on ``train`` = [(input, info), ...].
@@ -62,9 +86,12 @@ def optimize_with_human(
     """
     from opto.trainer.utils import batchify
 
+    if steps < 0 or candidates < 0 or batch_size <= 0 or (steps and not train):
+        raise ValueError("Expected non-negative steps and candidates, positive batch size and training data")
     gate = gate or HumanGate(responder=lambda d: None)
     hguide = HumanFeedbackGuide(guide, gate, feedback_policy, calls_per_step=batch_size)
     params = [p for p in optimizer.parameters if getattr(p, "trainable", False)]
+    labels = labels or dict(zip(map(id, params), parameter_names(params)))
     ledger = ledger or UsageLedger()
     history: List[Dict[str, Any]] = []
     stopped = "steps"
@@ -85,17 +112,17 @@ def optimize_with_human(
     for step in range(steps):
         t0 = time.time()
         batch = [train[(step * batch_size + j) % len(train)] for j in range(batch_size)]
+        current = param_values(params, labels)
         try:
             outputs = [run(x) for x, _ in batch]
             fbs = [hguide.get_feedback(x, out.data, info) for (x, info), out in zip(batch, outputs)]
-            current = param_values(params)
             optimizer.zero_feedback()
             optimizer.backward(batchify(*outputs), batchify(*[f for _, f in fbs]).data)
             pool = [current]
             for _ in range(candidates):
                 update = optimizer.propose()
                 optimizer.project(update)
-                cand = {**current, **{_name(p): v for p, v in update.items() if getattr(p, "trainable", False)}}
+                cand = {**current, **{labels[id(p)]: v for p, v in update.items() if id(p) in labels}}
                 if cand not in pool:
                     pool.append(cand)
             if scalarize is None:
@@ -104,19 +131,20 @@ def optimize_with_human(
                 with hguide.evaluation_context():
                     scores = [sum(one_score(x, o.data, i) for (x, i), o in zip(batch, outputs)) / len(batch)]
             for cand in pool[1:]:
-                set_param_values(params, cand)
+                set_param_values(params, cand, labels)
                 scores.append(batch_score(batch))
-            set_param_values(params, current)
         except BudgetExceeded:
-            set_param_values(params, current if "current" in locals() else param_values(params))
             stopped = "budget"
             break
+        finally:
+            set_param_values(params, current, labels)
 
         def describe(c: Dict[str, Any]) -> Dict[str, Any]:
             return {k: v for k, v in c.items() if v != current.get(k)} or {"(unchanged)": "keep current values"}
 
-        index, decision = choose_candidate(gate, selection_policy, pool, scores, step=step, describe=describe)
-        set_param_values(params, pool[index])
+        index, decision = choose_candidate(gate, selection_policy, pool, scores, step=step, describe=describe,
+                                           is_final=review_final and step == steps - 1)
+        set_param_values(params, pool[index], labels)
         row = {
             "step": step,
             "batch": [str(info.get("id", i)) if isinstance(info, dict) else str(i) for i, (_, info) in enumerate(batch)],
@@ -133,16 +161,26 @@ def optimize_with_human(
         history.append(row)
         if on_step:
             on_step(row)
-    return {"history": history, "final": param_values(params), "stopped": stopped,
+    return {"history": history, "final": param_values(params, labels), "stopped": stopped,
             "decisions": gate.log.summary(), "usage": ledger.summary()}
 
 
 def weighted_scalarizer(weights: Dict[str, float], minimize: Sequence[str] = ()) -> Callable[[Dict[str, float]], float]:
     """``sum(w * metric)``, with metrics in ``minimize`` counted negatively."""
+    if (not isinstance(weights, dict) or not weights
+            or any(not isinstance(k, str) or not k or type(v) not in (int, float)
+                   or not math.isfinite(v) or v < 0 for k, v in weights.items())
+            or not any(weights.values())):
+        raise ValueError("Expected finite non-negative metric weights with a positive weight")
+    if isinstance(minimize, str) or any(not isinstance(k, str) or not k for k in minimize):
+        raise ValueError("minimize must list metric names")
     low = set(minimize)
 
     def scalar(metrics: Dict[str, float]) -> float:
-        return sum(float(w) * (-1.0 if k in low else 1.0) * float(metrics.get(k, 0.0)) for k, w in weights.items())
+        """Require a complete, finite score for the requested metrics."""
+        if any(k not in metrics or not math.isfinite(float(metrics[k])) for k in weights):
+            raise ValueError("Missing or non-finite weighted metric")
+        return sum(float(w) * (-1.0 if k in low else 1.0) * float(metrics[k]) for k, w in weights.items())
 
     return scalar
 
@@ -166,35 +204,62 @@ def run_session(
     """
     from trace_bench.architectures import apply_architecture
     from trace_bench.feedback import FeedbackTemplateGuide
-    from trace_bench.runner import _select_trainables
+    from trace_bench.runner import _select_trainables, _stub_bundle, _stub_llm
 
-    bundle = apply_architecture(bundle, session.get("architecture") or (session.get("architectures") or [None])[0])
+    obj = session.get("objective") or {}
+    mode = obj.get("mode", "scalar")
+    if mode not in ("scalar", "weighted"):
+        raise ValueError(f"Live selection does not support {mode!r}. Use scalar or weighted.")
+    scalarize = weighted_scalarizer(obj.get("weights", {}), obj.get("minimize", [])) if mode == "weighted" else None
+    architecture = session.get("architecture") or (session.get("architectures") or ["native"])[0]
+    native_names = []
+    if architecture != "native" and "targets" in session:
+        native_names = parameter_names([p for p in bundle["param"].parameters() if p.trainable])
+    bundle = apply_architecture(bundle, architecture)
     model, guide = bundle["param"], bundle["guide"]
-    names = {str(getattr(p, "name", "")).split(":", 1)[0] for p in model.parameters()}
-    targets = [t for t in session.get("targets") or [] if t in names]  # native target names do not apply to others
-    if targets:
-        _select_trainables(model, include=targets)
+    trainable = [p for p in model.parameters() if getattr(p, "trainable", False)]
+    names = parameter_names(trainable)
+    labels = dict(zip(map(id, trainable), names))
+    if "targets" in session:
+        targets = session["targets"]
+        if not isinstance(targets, (list, tuple)) or not targets:
+            raise ValueError("Select one or more targets")
+        if native_names and set(targets) == set(native_names):
+            targets = names
+        if not targets or set(targets) - set(names):
+            raise ValueError(f"Unknown or ambiguous targets. Available targets are {names}")
+        _select_trainables(model, include=list(targets))
+    trainable = [p for p in trainable if p.trainable]
+    selected_ids = set(map(id, trainable))
+    if optimizer is not None and any(id(p) not in selected_ids for p in optimizer.parameters if p.trainable):
+        raise ValueError("Optimizer contains parameters outside the selected targets")
     template = session.get("feedback_template") or "raw"
     if template != "raw":
         guide = FeedbackTemplateGuide(guide, template)
+    offline = session.get("mode") == "stub"
     if optimizer is None:
         from opto.optimizers import OptoPrimeV2
 
+        if offline and optimizer_llm is None:
+            optimizer_llm = _stub_llm(bundle, "stub_optimizer_llm")
         objective = (bundle.get("optimizer_kwargs") or {}).get("objective")
-        trainable = [p for p in model.parameters() if getattr(p, "trainable", False)]
         optimizer = OptoPrimeV2(trainable, llm=optimizer_llm, **({"objective": objective} if objective else {}))
-    obj = session.get("objective") or {}
-    scalarize = None
-    if obj.get("mode", "scalar") != "scalar" and obj.get("weights"):
-        scalarize = weighted_scalarizer(obj["weights"], obj.get("minimize") or ())
     hf, hs = dict(session.get("human_feedback") or {}), dict(session.get("human_selection") or {})
     fpolicy = FeedbackPolicy(mode=hf.pop("policy", "never"), **{k: hf[k] for k in ("k", "patience", "min_delta", "threshold") if k in hf})
     spolicy = SelectionPolicy(mode=hs.pop("policy", "never"), **{k: hs[k] for k in ("top_k", "margin") if k in hs})
     ds = bundle["train_dataset"]
-    return optimize_with_human(
-        model, guide, list(zip(ds["inputs"], ds["infos"])), optimizer,
-        steps=int(session.get("steps", 4)), candidates=int(session.get("candidates", 3)),
-        batch_size=int(session.get("batch_size", 2)), feedback_policy=fpolicy, selection_policy=spolicy,
-        gate=gate, ledger=ledger, run_role=str(session.get("run_role", "model_run")), on_step=on_step,
-        scalarize=scalarize,
-    )
+    restore_client = offline and hasattr(model, "llm")
+    if restore_client:
+        previous = model.llm
+        _stub_bundle(bundle, "stub")
+    try:
+        return optimize_with_human(
+            model, guide, list(zip(ds["inputs"], ds["infos"])), optimizer,
+            steps=int(session.get("steps", 4)), candidates=int(session.get("candidates", 3)),
+            batch_size=int(session.get("batch_size", 2)), feedback_policy=fpolicy, selection_policy=spolicy,
+            gate=gate, ledger=ledger, run_role=str(session.get("run_role", "model_run")), on_step=on_step,
+            scalarize=scalarize, review_final=True, labels=labels,
+        )
+    finally:
+        if restore_client:
+            object.__setattr__(model, "llm", previous)

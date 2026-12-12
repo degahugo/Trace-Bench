@@ -240,6 +240,8 @@ def _load_hf_partitions(
     for split, split_specs in by_split.items():
         total = sum(count for _, count in split_specs)
         loaded = _load_hf_data(cfg, split, total) if total > 0 else []
+        if len(loaded) < total:
+            raise ValueError(f"HF split {split!r} has {len(loaded)} usable examples, requested {total}")
         start = 0
         for name, count in split_specs:
             partitions[name] = loaded[start : start + count]
@@ -394,6 +396,8 @@ def build_trace_problem(
         Agent framework to use. One of ``"trace"`` (default) or ``"dspy"``.
         Can be overridden per-task via ``eval_kwargs.framework`` in the run config.
     """
+    if type(num_eval_repeats) is not int or num_eval_repeats != 1:
+        raise ValueError("Only num_eval_repeats=1 is supported")
     cfg = _load_task_config(task_id)
 
     # Resolve dataset sizes: eval_kwargs > hf_tasks.yaml > hardcoded fallback.

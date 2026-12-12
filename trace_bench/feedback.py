@@ -130,8 +130,34 @@ class FeedbackTemplateGuide(_GuideBase):  # type: ignore[misc]
             return fn(task, response, info, **kwargs)
         return self._base(task, response, info, **kwargs)
 
-    def get_feedback(self, task, response, info=None, **kwargs):
+    @property
+    def evaluate_with_metrics(self) -> Any:
+        """Expose a combined evaluator only when the wrapped guide provides one."""
+        evaluate = getattr(self._base, "evaluate_with_metrics", None)
+        if not callable(evaluate):
+            return None
+
+        def combined(task: Any, response: Any, info: Any) -> tuple[float, str, dict]:
+            """Render the template with the same observations used for scoring."""
+            score, feedback, metrics = evaluate(task, response, info)
+            return score, self._render(task, response, info, score, feedback, metrics), metrics
+
+        return combined
+
+    def get_feedback(self, task: Any, response: Any, info: Any = None, **kwargs: Any) -> tuple[Any, str]:
+        if self._needs_metrics and self.evaluate_with_metrics is not None and not kwargs:
+            return self.evaluate_with_metrics(task, response, info)[:2]
         score, feedback = self._base_feedback(task, response, info, **kwargs)
+        metrics: Dict[str, Any] = {}
+        if self._needs_metrics and callable(getattr(self._base, "get_score_dict", None)):
+            try:
+                metrics = dict(self._base.get_score_dict(task, response, info, **kwargs) or {})
+            except Exception:
+                metrics = {}
+        return score, self._render(task, response, info, score, feedback, metrics)
+
+    def _render(self, task: Any, response: Any, info: Any, score: Any, feedback: Any, metrics: dict) -> str:
+        """Render feedback from already computed measurements."""
         fields: Dict[str, Any] = {}
         if isinstance(info, Mapping):
             fields.update({str(k): v for k, v in info.items()})
@@ -140,16 +166,10 @@ class FeedbackTemplateGuide(_GuideBase):  # type: ignore[misc]
         else:
             fields["info"] = info
             reference = getattr(info, "answer", info)
-        metrics: Dict[str, Any] = {}
-        if self._needs_metrics and callable(getattr(self._base, "get_score_dict", None)):
-            try:
-                metrics = dict(self._base.get_score_dict(task, response, info, **kwargs) or {})
-            except Exception:
-                metrics = {}
         fields.update({f"metric_{k}": v for k, v in metrics.items()})
         fields.update(task=task, response=response, reference=reference, score=score,
                       feedback=feedback, metrics=metrics)
-        return score, render_feedback(self.template, self.max_field_chars, **fields)
+        return render_feedback(self.template, self.max_field_chars, **fields)
 
     def get_score_dict(self, task, response, info=None, **kwargs):
         fn = getattr(self._base, "get_score_dict", None)

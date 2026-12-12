@@ -205,23 +205,22 @@ class BBEHGuide(Guide):
 
     # -- Guide interface ----------------------------------------------------
 
+    def evaluate_with_metrics(
+        self, query: Any, response: Any, reference: Any = None,
+    ) -> Tuple[float, str, Dict[str, float]]:
+        """Measure accuracy and time on the same invocation."""
+        correct, feedback, elapsed = self._evaluate(str(response), str(query or ""), str(reference or ""))
+        return float(correct), feedback, {"accuracy": float(correct), "execution_time_s": elapsed}
+
     def get_feedback(
-        self, query, response, reference=None, **kwargs,
+        self, query: Any, response: Any, reference: Any = None, **kwargs: Any,
     ) -> Tuple[float, str]:
-        question = str(query) if query is not None else ""
-        correct, feedback, _ = self._evaluate(
-            str(response), question, str(reference or ""),
-        )
-        return float(correct), feedback
+        return self.evaluate_with_metrics(query, response, reference)[:2]
 
     def get_score_dict(
-        self, query, response, reference=None, **kwargs,
+        self, query: Any, response: Any, reference: Any = None, **kwargs: Any,
     ) -> Dict[str, float]:
-        question = str(query) if query is not None else ""
-        correct, _, exec_time = self._evaluate(
-            str(response), question, str(reference or ""),
-        )
-        return {"accuracy": float(correct), "execution_time_s": exec_time}
+        return self.evaluate_with_metrics(query, response, reference)[2]
 
 
 # ---------------------------------------------------------------------------
@@ -242,7 +241,11 @@ def build_trace_problem(**eval_kwargs):
     seed = eval_kwargs.get("seed", 42)
     objective_mode = eval_kwargs.get("objective_mode", "weighted")
 
-    train_examples, _ = _load_examples(n_train, n_val, seed)
+    if type(n_train) is not int or type(n_val) is not int or n_train < 1 or n_val < 0:
+        raise ValueError("Expected positive n_train and non-negative n_val")
+    train_examples, val_examples = _load_examples(n_train, n_val, seed)
+    if len(train_examples) != n_train or len(val_examples) != n_val:
+        raise ValueError("Not enough BBEH examples for the requested train and validation splits")
 
     param = trace.node(
         _INITIAL_CODE,
@@ -263,8 +266,8 @@ def build_trace_problem(**eval_kwargs):
 
     objective_config = ObjectiveConfig(
         mode=objective_mode,
-        weights={"accuracy": 1.0, "execution_time_s": 0.3},
-        minimize=frozenset({"execution_time_s"}),
+        weights=eval_kwargs.get("objective_weights", {"accuracy": 1.0, "execution_time_s": 0.3}),
+        minimize=frozenset(eval_kwargs.get("objective_minimize", {"execution_time_s"})),
         seed=seed,
     )
 
@@ -272,6 +275,8 @@ def build_trace_problem(**eval_kwargs):
         param=param,
         guide=guide,
         train_dataset=train_dataset,
+        validate_dataset=dict(inputs=[ex["question"] for ex in val_examples],
+                              infos=[ex["answer"] for ex in val_examples]) if val_examples else None,
         optimizer_kwargs=dict(
             objective=(
                 "Improve the Python code to correctly evaluate boolean expressions. "

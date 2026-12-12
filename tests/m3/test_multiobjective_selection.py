@@ -18,22 +18,22 @@ ObjectiveConfig = objectives.ObjectiveConfig
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
-def _old_rule(si, sf, init, fin):
-    best = R._select_best_state(init, fin, si, sf)
-    if isinstance(si, (int, float)) and isinstance(sf, (int, float)):
-        return best, max(si, sf)
-    return best, (sf if sf is not None else si)
-
-
 @pytest.mark.parametrize("seed", range(40))
-def test_scalar_rule_unchanged_without_objective(seed):
+def test_scalar_rule_keeps_best_valid_candidate(seed: int) -> None:
+    """Preserve scalar ordering and reject pairs with no valid measurement."""
     rng = random.Random(seed)
     pick = lambda: rng.choice([None, 0.1, 0.5, 0.5, 0.9, -3.0, "nan?"])  # noqa: E731
     si, sf = pick(), pick()
     init, fin = {"s": "init"}, {"s": "final"}
     for bundle in ({}, {"objective_config": ObjectiveConfig(mode="scalar")}):
+        valid = [(score, i) for i, score in enumerate((si, sf)) if isinstance(score, float)]
+        if not valid:
+            with pytest.raises(ValueError):
+                R._choose_best(bundle, {"score": si}, {"score": sf}, init, fin)
+            continue
+        expected, idx = max(valid)
         best, val, sel = R._choose_best(bundle, {"score": si}, {"score": sf}, init, fin)
-        assert (best, val) == _old_rule(si, sf, init, fin)
+        assert (best, val) == ((init, fin)[idx], expected)
         assert sel["rule"] == "scalar_max"
 
 

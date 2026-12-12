@@ -60,7 +60,7 @@ from llm4ad_loader import Evaluation
 # from llm4ad.task.science_discovery.feynman_srsd.template import template_program, task_description  # Template values embedded below
 
 # Embedded template values
-template_program = 'import numpy as np\n\ndef equation(xs: np.ndarray, params: np.ndarray) -> np.ndarray:\n    """ Mathematical function\n    Args:\n        xs: A 2-d numpy array.\n        params: Array of numeric constants or parameters to be optimized.\n\n    Return:\n        A numpy array.\n    """\n    return params[0] * x[0] + params[1] * x[0] + params[2]'
+template_program = 'import numpy as np\n\ndef equation(xs: np.ndarray, params: np.ndarray) -> np.ndarray:\n    """ Mathematical function\n    Args:\n        xs: A 2-d numpy array.\n        params: Array of numeric constants or parameters to be optimized.\n\n    Return:\n        A numpy array.\n    """\n    return params[0] * xs[0] + params[1] * xs[0] + params[2]'
 task_description = "Find the mathematical function skeleton to fit a dataset, you don't have to use all the params."
 
 
@@ -151,7 +151,7 @@ FUNCTION_SIGNATURE = 'def equation(...):'
 IMPORT_HEADER = 'import math\nimport numpy as np'
 TASK_DESCRIPTION = "Find the mathematical function skeleton to fit a dataset, you don't have to use all the params."
 OBJECTIVE_TEXT = "You are optimizing the implementation of `equation` for the LLM4AD task.\\n\\nTask description:\\nFind the mathematical function skeleton to fit a dataset, you don't have to use all the params.\\n\\nYour goal is to return a correct and efficient function whose score (computed by the task evaluator) is as high as possible."
-TEMPLATE_FUNCTION = 'import numpy as np\n\ndef equation(xs: np.ndarray, params: np.ndarray) -> np.ndarray:\n    """ Mathematical function\n    Args:\n        xs: A 2-d numpy array.\n        params: Array of numeric constants or parameters to be optimized.\n\n    Return:\n        A numpy array.\n    """\n    return params[0] * x[0] + params[1] * x[0] + params[2]'
+TEMPLATE_FUNCTION = 'import numpy as np\n\ndef equation(xs: np.ndarray, params: np.ndarray) -> np.ndarray:\n    """ Mathematical function\n    Args:\n        xs: A 2-d numpy array.\n        params: Array of numeric constants or parameters to be optimized.\n\n    Return:\n        A numpy array.\n    """\n    return params[0] * xs[0] + params[1] * xs[0] + params[2]'
 EVAL_CLASS_NAME = 'FeynmanEvaluation'
 EVAL_KWARGS = {'test_id(1~120)': 1, 'sample_size': 5000, 'timeout_seconds': 20}
 

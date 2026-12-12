@@ -1,141 +1,130 @@
+"""Optional MLflow mirror of completed Trace-Bench artifacts."""
+
 from __future__ import annotations
 
+import json
+import logging
+import os
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, Optional
-import json
-import os
+from typing import Any
 
 from trace_bench.artifacts import sanitize_for_json
 
-
-def _has_mlflow() -> bool:
-    try:
-        import mlflow  # noqa: F401
-        return True
-    except Exception:
-        return False
-
-
-def _enabled() -> bool:
-    # Only enable when explicitly configured.
-    return bool(os.environ.get("MLFLOW_TRACKING_URI")) and _has_mlflow()
-
-
-def _safe_import_mlflow():
-    import mlflow  # type: ignore
-    return mlflow
-
-
-def _to_jsonable(value: Any) -> Any:
-    return sanitize_for_json(value)
+logger = logging.getLogger(__name__)
 
 
 @dataclass
 class MLflowRunContext:
     run_id: str
     active_run_id: str
+    run_dir: Path
+    client: Any
+
+    def owns_active_run(self) -> bool:
+        """Never send data to or terminate a run opened by another caller."""
+        active = self.client.active_run()
+        if active is not None and active.info.run_id == self.active_run_id:
+            return True
+        logger.warning("MLflow parent changed. Skipping telemetry for this run.")
+        return False
 
 
-def log_run_start(run_dir: str | Path, config_snapshot: Dict[str, Any], env_json: Dict[str, Any], git_json: Dict[str, Any]) -> Optional[MLflowRunContext]:
-    """Create/activate an MLflow run and log run-level context.
+def _warn(operation: str, exc: Exception) -> None:
+    """Backend exception messages may contain tracking credentials."""
+    logger.warning("MLflow %s failed (%s)", operation, type(exc).__name__)
 
-    Filesystem remains source of truth; MLflow is a mirror.
-    No-op if not enabled.
-    """
-    if not _enabled():
+
+def log_run_start(
+    run_dir: str | Path,
+    config_snapshot: dict[str, Any],
+    env_json: dict[str, Any] | None = None,
+    git_json: dict[str, Any] | None = None,
+) -> MLflowRunContext | None:
+    """Start a parent only when explicitly configured and no caller owns the session."""
+    uri = os.environ.get("MLFLOW_TRACKING_URI")
+    if not uri:
+        return None
+    ctx = None
+    try:
+        import mlflow
+
+        if mlflow.active_run() is not None or os.getenv("MLFLOW_RUN_ID"):
+            logger.warning("MLflow already has a caller-owned run. Skipping the benchmark mirror.")
+            return None
+        mlflow.set_tracking_uri(uri)
+        path = Path(run_dir)
+        active = mlflow.start_run(run_name=path.name)
+        ctx = MLflowRunContext(path.name, active.info.run_id, path, mlflow)
+        mlflow.set_tag("trace_bench.run_id", path.name)
+        mlflow.set_tag("trace_bench.run_dir", str(path))
+        for key, value in sanitize_for_json(config_snapshot).items():
+            if isinstance(value, (str, int, float, bool)) or value is None:
+                mlflow.log_param(f"cfg.{key}", value)
+        return ctx
+    except Exception as exc:
+        _warn("startup", exc)
+        log_run_end(ctx, None)
         return None
 
-    mlflow = _safe_import_mlflow()
-    mlflow.set_tracking_uri(os.environ["MLFLOW_TRACKING_URI"])
 
-    run_path = Path(run_dir)
-    run_id = run_path.name
-
-    active = mlflow.start_run(run_name=run_id)
-    active_run_id = active.info.run_id
-
-    mlflow.set_tag("trace_bench.run_id", run_id)
-    mlflow.set_tag("trace_bench.run_dir", str(run_path))
-
-    # Params: keep shallow + stable.
-    for k, v in _to_jsonable(config_snapshot).items():
-        if isinstance(v, (str, int, float, bool)) or v is None:
-            mlflow.log_param(f"cfg.{k}", v)
-
-    # Artifacts: link canonical files.
-    for rel in ["meta/config.snapshot.yaml", "meta/manifest.json", "results.csv", "summary.json", "meta/env.json", "meta/git.json"]:
-        p = run_path / rel
-        if p.exists():
-            try:
-                mlflow.log_artifact(str(p), artifact_path="trace_bench")
-            except Exception:
-                pass
-
-    return MLflowRunContext(run_id=run_id, active_run_id=active_run_id)
-
-
-def log_job_result(ctx: Optional[MLflowRunContext], job_meta: Dict[str, Any], results_row: Dict[str, Any]) -> None:
-    """Log job-level params/metrics; no-op if not enabled or no context."""
-    if ctx is None or not _enabled():
+def log_job_result(
+    ctx: MLflowRunContext | None, job_meta: dict[str, Any], results_row: dict[str, Any]
+) -> None:
+    """Log each job as a nested run under the already active parent."""
+    if ctx is None:
         return
-
-    mlflow = _safe_import_mlflow()
-
-    # Tags identify the job.
-    job_id = str(job_meta.get("job_id") or results_row.get("job_id") or "")
-    task_id = str(job_meta.get("task_id") or results_row.get("task_id") or "")
-    trainer_id = str(job_meta.get("trainer_id") or results_row.get("trainer_id") or "")
-
     try:
-        # Keep run-level metrics on the parent run, but isolate per-job tags/params/metrics
-        # in nested runs so repeated keys do not collide.
-        with mlflow.start_run(run_id=ctx.active_run_id):
-            nested_name = f"job:{job_id}" if job_id else "job:unknown"
-            with mlflow.start_run(run_name=nested_name, nested=True):
-                mlflow.set_tag("trace_bench.parent_run_id", ctx.run_id)
-                mlflow.set_tag("trace_bench.job_id", job_id)
-                mlflow.set_tag("trace_bench.task_id", task_id)
-                mlflow.set_tag("trace_bench.trainer_id", trainer_id)
-                mlflow.set_tag("trace_bench.suite", str(job_meta.get("suite") or results_row.get("suite") or ""))
+        if not ctx.owns_active_run():
+            return
+        mlflow = ctx.client
+        job_id = job_meta.get("job_id") or results_row.get("job_id") or "unknown"
+        with mlflow.start_run(run_name=f"job:{job_id}", nested=True):
+            mlflow.set_tag("trace_bench.parent_run_id", ctx.run_id)
+            for key in ("job_id", "task_id", "trainer_id", "suite"):
+                mlflow.set_tag(f"trace_bench.{key}", str(job_meta.get(key) or results_row.get(key) or ""))
+            for key in ("score_val_initial", "score_val_final", "score_val", "score_test", "time_seconds"):
+                value = results_row.get(key)
+                if isinstance(value, (int, float)):
+                    mlflow.log_metric(key, float(value))
+            mlflow.log_param("status", str(results_row.get("status") or job_meta.get("status") or ""))
+            for key in ("resolved_trainer_kwargs", "resolved_optimizer_kwargs"):
+                mlflow.log_param(key, json.dumps(sanitize_for_json(job_meta.get(key) or {}), sort_keys=True))
+    except Exception as exc:
+        _warn("job logging", exc)
 
-                for key in ("score_val_initial", "score_val_final", "score_val", "score_test", "time_seconds"):
-                    v = results_row.get(key)
-                    if isinstance(v, (int, float)):
-                        mlflow.log_metric(key, float(v))
 
-                mlflow.log_param("status", str(results_row.get("status") or job_meta.get("status") or ""))
-                mlflow.log_param(
-                    "resolved_trainer_kwargs",
-                    json.dumps(_to_jsonable(job_meta.get("resolved_trainer_kwargs") or {}), sort_keys=True),
-                )
-                mlflow.log_param(
-                    "resolved_optimizer_kwargs",
-                    json.dumps(_to_jsonable(job_meta.get("resolved_optimizer_kwargs") or {}), sort_keys=True),
-                )
-    except Exception:
-        # Telemetry should never break benchmark execution.
+def log_run_end(ctx: MLflowRunContext | None, summary_json: dict[str, Any] | None) -> None:
+    """Upload finalized artifacts on success and close the parent on either exit."""
+    if ctx is None:
         return
-
-
-def log_run_end(ctx: Optional[MLflowRunContext], summary_json: Dict[str, Any]) -> None:
-    if ctx is None or not _enabled():
-        return
-
-    mlflow = _safe_import_mlflow()
-    counts = summary_json.get("counts") or {}
-    if isinstance(counts, dict):
-        for k, v in counts.items():
-            if isinstance(v, int):
+    try:
+        if not ctx.owns_active_run():
+            return
+        mlflow = ctx.client
+        if summary_json is None:
+            mlflow.end_run(status="FAILED")
+            return
+        try:
+            for rel in (
+                "meta/config.snapshot.yaml",
+                "meta/manifest.json",
+                "results.csv",
+                "summary.json",
+                "meta/env.json",
+                "meta/git.json",
+            ):
                 try:
-                    mlflow.log_metric(f"run.count_{k}", float(v))
-                except Exception:
-                    pass
-    try:
-        mlflow.end_run()
-    except Exception:
-        pass
+                    mlflow.log_artifact(str(ctx.run_dir / rel), artifact_path="trace_bench")
+                except Exception as exc:
+                    _warn(f"upload of {rel}", exc)
+            for key, value in (summary_json.get("counts") or {}).items():
+                if isinstance(value, int):
+                    mlflow.log_metric(f"run.count_{key}", float(value))
+        finally:
+            mlflow.end_run()
+    except Exception as exc:
+        _warn("finalization", exc)
 
 
 __all__ = ["MLflowRunContext", "log_run_start", "log_job_result", "log_run_end"]
-

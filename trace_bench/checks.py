@@ -31,6 +31,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tupl
 
 __all__ = [
     "fingerprint",
+    "example_ids",
     "check_split_overlap",
     "reference_texts",
     "detect_parse_residue",
@@ -80,6 +81,32 @@ def fingerprint(x: Any) -> str:
     """Content hash, insensitive to case, whitespace and dict key order."""
     blob = json.dumps(_canonical(x), sort_keys=True, ensure_ascii=False, default=repr)
     return hashlib.sha1(blob.encode("utf-8")).hexdigest()
+
+
+def example_ids(inputs: Sequence[Any], infos: Sequence[Any]) -> list[str] | None:
+    """Hash exact input/reference pairs, never approximate opaque data with repr."""
+    def encode(value: Any) -> Any:
+        """Keep types and whitespace significant, unlike the fuzzy overlap check."""
+        if value is None or type(value) in (str, bool, int, float):
+            return value
+        if type(value) in (list, tuple):
+            return type(value).__name__, [encode(v) for v in value]
+        if type(value) is dict and all(isinstance(k, str) for k in value):
+            return {k: encode(v) for k, v in value.items()}
+        if dataclasses.is_dataclass(value) and not isinstance(value, type):
+            return (type(value).__module__, type(value).__qualname__,
+                    {f.name: encode(getattr(value, f.name)) for f in dataclasses.fields(value)})
+        raise TypeError("Example has no stable representation")
+
+    if len(inputs) != len(infos):
+        return None
+    try:
+        return [
+            hashlib.sha256(json.dumps(encode(pair), sort_keys=True, allow_nan=False).encode()).hexdigest()
+            for pair in zip(inputs, infos)
+        ]
+    except (TypeError, ValueError, RecursionError, AttributeError):
+        return None
 
 
 def check_split_overlap(

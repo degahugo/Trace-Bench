@@ -371,6 +371,7 @@ def _build_from_dataset(task_name: str, eval_kwargs: Dict[str, Any]) -> Dict[str
         "metadata": {
             "benchmark": "veribench",
             "entry": "VeriBenchAgent",
+            "evaluator": "lean_heuristic",
             "task_name": task_name,
             "category": category,
         },
@@ -390,13 +391,15 @@ def build_bundle(task_name: str, eval_kwargs: Optional[Dict[str, Any]] = None) -
     """
     eval_kwargs = dict(eval_kwargs or {})
 
+    allow_heuristic = eval_kwargs.pop("allow_heuristic", False)
     # Path 1: entrypoint-based
     try:
         return _build_from_entrypoint(task_name, eval_kwargs)
     except NotImplementedError:
         pass
 
-    # Path 2: dataset-based
+    if allow_heuristic is not True:
+        raise NotImplementedError("Lean verification unavailable. Set allow_heuristic for the offline heuristic.")
     return _build_from_dataset(task_name, eval_kwargs)
 
 

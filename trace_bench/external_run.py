@@ -24,11 +24,8 @@ Usage::
 """
 from __future__ import annotations
 
-import csv
-import io
 import json
 import os
-import tempfile
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -37,6 +34,8 @@ from typing import Any, Dict, Iterable, List, Optional
 from trace_bench.artifacts import (
     JobArtifacts,
     RunArtifacts,
+    atomic_write_text,
+    write_csv,
     init_job_dir,
     init_run_dir,
     sanitize_for_json,
@@ -44,7 +43,9 @@ from trace_bench.artifacts import (
     write_git_json,
 )
 from trace_bench.results import (
+    _num,
     AGGREGATE_COLUMNS,
+    LEADERBOARD_COLUMNS,
     RESULT_COLUMNS,
     aggregate_results,
     variant_label,
@@ -56,28 +57,7 @@ from trace_bench.results import (
 
 __all__ = ["ExternalRunWriter", "atomic_write_text"]
 
-_LEADERBOARD_FIELDS = [
-    "rank", "task_id", "suite", "job_id", "trainer_id",
-    "resolved_optimizer", "score_val", "score_test", "time_seconds",
-]
 _STATUSES = {"ok", "failed", "skipped", "budget_exceeded", "timeout"}
-
-
-def atomic_write_text(path: Path, text: str) -> None:
-    """Write ``text`` to ``path`` atomically (temp file in the same dir + rename)."""
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
-            f.write(text)
-        os.replace(tmp, path)
-    except BaseException:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
 
 
 def _json_text(payload: Any) -> str:
@@ -98,9 +78,8 @@ def _now_iso() -> str:
 
 
 def _best_of(si: Any, sf: Any) -> Any:
-    if isinstance(si, (int, float)) and isinstance(sf, (int, float)):
-        return max(si, sf)
-    return sf if sf is not None else si
+    """Select the greatest finite observation, retaining zero as a valid score."""
+    return max((v for v in (_num(si), _num(sf)) if v is not None), default=None)
 
 
 class ExternalRunWriter:
@@ -117,7 +96,6 @@ class ExternalRunWriter:
         capture_env: bool = True,
     ) -> None:
         self.run_id = run_id or f"{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:8]}"
-        self._job_params: Dict[str, Any] = {}
         if any(sep in self.run_id for sep in ("/", "\\")) or self.run_id in {"", ".", ".."}:
             raise ValueError(f"invalid run_id {self.run_id!r}")
         self.label = label
@@ -190,9 +168,11 @@ class ExternalRunWriter:
             raise ValueError(f"duplicate job_id {job_id!r}")
         if score_val is None:
             score_val = _best_of(score_val_initial, score_val_final)
-        if best_state is None:
-            best_state = final_state if score_val == score_val_final else initial_state
-        self._job_params[job_id] = (dict(params or {}), dict(eval_kwargs or {}))
+        if status == "ok" and (_num(score_val) is None or (score_test is not None and _num(score_test) is None)):
+            status, feedback = "failed", "Missing or non-finite score"
+        chosen = "final" if score_val == score_val_final else "initial" if score_val == score_val_initial else None
+        if best_state is None and chosen:
+            best_state = final_state if chosen == "final" else initial_state
         tokens = dict(tokens or {})
         llm = dict(llm or {})
         suite = task_id.split(":", 1)[0] if ":" in task_id else "external"
@@ -214,6 +194,8 @@ class ExternalRunWriter:
             final_state_path=rel(job_art.final_state_yaml), state_history_path=rel(job_art.state_history_jsonl),
             tb_logdir=rel(job_art.tb_dir),
         )
+        row["variant"] = variant_label(sanitize_for_json(params or {}), sanitize_for_json(eval_kwargs or {}))
+        row["resolved_trainer"] = trainer_id
         if evaluation is None:
             evaluation = {"val_initial": {"score": score_val_initial}, "val_final": {"score": score_val_final},
                           "selection": {"rule": "external"}}
@@ -225,9 +207,18 @@ class ExternalRunWriter:
             a = (evaluation.get("val_initial") or {}).get("per_example")
             b = (evaluation.get("val_final") or {}).get("per_example")
             if isinstance(a, list) and isinstance(b, list) and a and len(a) == len(b):
-                from trace_bench.stats import paired_comparison
+                from trace_bench.stats import paired_evaluations
 
-                evaluation.setdefault("val_final_vs_initial", paired_comparison(a, b, n_boot=2000, seed=0))
+                try:
+                    comparison = paired_evaluations(
+                        evaluation["val_initial"], evaluation["val_final"], external=True, n_boot=2000, seed=0
+                    )
+                    evaluation.setdefault("val_final_vs_initial", comparison)
+                except ValueError as exc:
+                    evaluation["comparison_error"] = str(exc)
+        if chosen:
+            evaluation["selection"] = {"chosen": chosen, **(evaluation.get("selection") or {})}
+        row["evaluation_split"] = (evaluation.get("val_initial") or {}).get("dataset")
         atomic_write_text(job_art.artifacts_dir / "evaluation.json", _json_text(evaluation))
         meta = {
             "job_id": job_id, "task_id": task_id, "suite": suite, "trainer_id": trainer_id,
@@ -272,27 +263,12 @@ class ExternalRunWriter:
 
     # ------------------------------------------------------------------
     def _write_tables(self) -> None:
-        buf = io.StringIO()
-        writer = csv.DictWriter(buf, fieldnames=RESULT_COLUMNS, extrasaction="ignore")
-        writer.writeheader()
-        for row in self.rows:
-            writer.writerow(build_results_csv_row(row))
-        atomic_write_text(self.artifacts.results_csv, buf.getvalue())
+        write_csv(self.artifacts.results_csv, RESULT_COLUMNS, [build_results_csv_row(r) for r in self.rows])
         summary = summarize_results(self.rows)
         summary.update({"run_id": self.run_id, "tags": self.tags, "token_scope": "external", "label": self.label})
         atomic_write_text(self.artifacts.summary_json, _json_text(summary))
-        lb = build_leaderboard_rows(self.rows)
-        buf = io.StringIO()
-        writer = csv.DictWriter(buf, fieldnames=_LEADERBOARD_FIELDS)
-        writer.writeheader()
-        writer.writerows(lb)
-        atomic_write_text(self.artifacts.leaderboard_csv, buf.getvalue())
-        buf = io.StringIO()
-        writer = csv.DictWriter(buf, fieldnames=AGGREGATE_COLUMNS)
-        writer.writeheader()
-        variants = {r["job_id"]: variant_label(*self._job_params.get(r["job_id"], ({}, {}))) for r in self.rows}
-        writer.writerows(aggregate_results([{**r, "variant": variants[r["job_id"]]} for r in self.rows]))
-        atomic_write_text(self.run_dir / "aggregate.csv", buf.getvalue())
+        write_csv(self.artifacts.leaderboard_csv, LEADERBOARD_COLUMNS, build_leaderboard_rows(self.rows))
+        write_csv(self.run_dir / "aggregate.csv", AGGREGATE_COLUMNS, aggregate_results(self.rows))
         manifest = {"run_id": self.run_id, "generated_at": _now_iso(), "jobs": self.manifest_jobs,
                     "tags": self.tags, "source": "external", "label": self.label}
         atomic_write_text(self.artifacts.manifest_json, _json_text(manifest))

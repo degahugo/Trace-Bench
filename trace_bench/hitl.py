@@ -224,12 +224,15 @@ class DecisionLog:
     def summary(self) -> Dict[str, Any]:
         recs = list(self.records)
         answered = [r for r in recs if r.get("status") == "answered"]
-        lat = [r["latency_s"] for r in answered if isinstance(r.get("latency_s"), (int, float))]
+        humans = [r for r in answered if r.get("source", "human") == "human"]
+        lat = [r["latency_s"] for r in humans if isinstance(r.get("latency_s"), (int, float))]
         return {
             "requests": len(recs),
             "answered": len(answered),
             "timeouts": sum(1 for r in recs if r.get("status") == "timeout"),
-            "edited": sum(1 for r in recs if r.get("edited") is True),
+            "edited": sum(1 for r in humans if r.get("edited") is True),
+            "human": len(humans),
+            "replayed": sum(r.get("source") == "replay" for r in answered),
             "human_seconds": round(sum(lat), 3),
             "by_kind": {k: sum(1 for r in recs if r.get("kind") == k) for k in sorted({r.get("kind") for r in recs})},
         }
@@ -277,6 +280,20 @@ class HumanGate:
         self._answers: Dict[str, Any] = {}
         self._closed = False
 
+    def _apply_answer(self, d: Decision, answer: Any, default: Any) -> None:
+        """Record the effective response before publishing a decision to the log."""
+        if answer is None or (isinstance(answer, str) and not answer.strip()):
+            d.final, d.source, d.status = default, "default", "missing"
+            return
+        if d.kind == "selection" and d.payload.get("options"):
+            if isinstance(answer, str) and answer.strip().isdecimal():
+                answer = int(answer)
+            if type(answer) is not int or answer not in [o["index"] for o in d.payload["options"]]:
+                d.final, d.source, d.status = default, "default", "invalid"
+                return
+        source = "replay" if isinstance(self.responder, ReplayResponder) else "human"
+        d.final, d.source, d.status = answer, source, "answered"
+
     def request(
         self,
         kind: str,
@@ -293,7 +310,7 @@ class HumanGate:
         if self.responder is not None:
             try:
                 answer = self.responder(d)
-                d.final, d.source, d.status = answer, "human", "answered"
+                self._apply_answer(d, answer, default)
             except Exception as exc:
                 d.final, d.source, d.status = default, "default", "error"
                 d.meta["error"] = f"{type(exc).__name__}: {exc}"
@@ -316,7 +333,7 @@ class HumanGate:
                 self._cond.wait(remaining)
             self._pending.pop(d.request_id, None)
             if d.request_id in self._answers:
-                d.final, d.source, d.status = self._answers.pop(d.request_id), "human", "answered"
+                self._apply_answer(d, self._answers.pop(d.request_id), default)
             else:
                 d.final, d.source = default, "default"
                 d.status = "cancelled" if self._closed else "timeout"
@@ -337,7 +354,7 @@ class HumanGate:
 
     def respond(self, request_id: str, answer: Any) -> bool:
         with self._cond:
-            if request_id not in self._pending:
+            if request_id not in self._pending or request_id in self._answers:
                 return False
             self._answers[request_id] = answer
             self._cond.notify_all()
@@ -353,6 +370,19 @@ class HumanGate:
 # ---------------------------------------------------------------------------
 # Guide wrapper
 # ---------------------------------------------------------------------------
+
+def replay_policy(options: Dict[str, Any]) -> FeedbackPolicy:
+    """Validate benchmark replay options before reading decisions or starting a job."""
+    if not isinstance(options, dict) or not isinstance(options.get("replay"), str) or not options["replay"].strip():
+        raise ValueError("human_feedback requires a replay path")
+    if type(options.get("reuse", False)) is not bool or not isinstance(options.get("match", ""), str):
+        raise ValueError("human_feedback requires boolean reuse and a string match path")
+    calls = options.get("calls_per_step", 1)
+    if type(calls) is not int or calls < 1 or options.get("merge", "append") not in ("append", "prepend", "replace"):
+        raise ValueError("Invalid human_feedback merge strategy or calls_per_step")
+    return FeedbackPolicy(mode=options.get("policy", "first_k"),
+                          **{k: options[k] for k in ("k", "patience", "min_delta", "threshold") if k in options})
+
 
 class HumanFeedbackGuide(_GuideBase):  # type: ignore[misc]
     """Wrap a guide; add human feedback when ``policy`` fires. Score is untouched.
@@ -514,7 +544,7 @@ class ReplayResponder:
     def __init__(self, records: Sequence[Dict[str, Any]], kind: str = "feedback", match: Optional[str] = None,
                  reuse: bool = False) -> None:
         self.records = [r for r in records if r.get("kind") == kind and r.get("status") == "answered"
-                        and r.get("final") not in (None, "")]
+                        and r.get("source", "human") == "human" and r.get("final") not in (None, "")]
         self.match = match
         self.reuse = reuse
         self._used: set = set()
@@ -565,8 +595,4 @@ def choose_candidate(
     payload = {"options": [{"index": i, "score": scores[i], "candidate": describe(candidates[i])} for i in short]}
     answer, decision = gate.request("selection", payload, default=auto, draft=auto, step=step,
                                     meta={"policy": policy.mode})
-    try:
-        index = int(answer)
-    except (TypeError, ValueError):
-        return auto, decision
-    return (index if index in short else auto), decision
+    return answer, decision

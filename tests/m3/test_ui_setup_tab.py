@@ -40,7 +40,8 @@ def test_bench_config_variants_are_valid_runconfigs():
     assert [len(t["params_variants"]) for t in auto_only["trainers"]] == [1, 1]
     cfg = bench_config(s, replay="runs/decisions.jsonl", match="payload.info.id")
     ps = cfg["trainers"][0]["params_variants"]
-    assert ps[0] == {"ps_steps": 2, "trainable_params": ["prompt"], "feedback_template": "score_first"}
+    assert ps[0] == {"ps_steps": 2, "num_candidates": 3, "batch_size": 2,
+                     "trainable_params": ["prompt"], "feedback_template": "score_first"}
     assert ps[1]["human_feedback"] == {"policy": "first_k", "k": 2, "replay": "runs/decisions.jsonl",
                                        "match": "payload.info.id"}
     assert cfg["tasks"][0]["eval_kwargs"] == {"objective_mode": "pareto", "objective_weights": {"acc": 1},

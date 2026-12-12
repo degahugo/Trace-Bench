@@ -6,7 +6,15 @@ import json
 from trace_bench.artifacts import sanitize_for_json
 
 
+LEADERBOARD_COLUMNS = [
+    "rank", "task_id", "suite", "job_id", "trainer_id", "resolved_trainer",
+    "resolved_optimizer", "variant", "evaluation_split", "score_val", "score_test", "time_seconds",
+]
+
 RESULT_COLUMNS = [
+    "variant",
+    "evaluation_split",
+    "resolved_trainer",
     "run_id",
     "job_id",
     "task_id",
@@ -141,49 +149,24 @@ def build_results_csv_row(row: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def build_leaderboard_rows(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    def _score(v: Any) -> float:
-        try:
-            return float(v)
-        except Exception:
-            return float("-inf")
-
-    # Keep the best run per (task_id, trainer_id, resolved_optimizer) so every
-    # distinct trainer/optimizer combination appears once per task.
-    # resolved_optimizer distinguishes e.g. dspy.MIPROv2 vs dspy.SIMBA which
-    # both carry trainer_id="DSPyTrainer".
-    best_by_key: Dict[str, Dict[str, Any]] = {}
-    for row in rows or []:
-        if str(row.get("status")) != "ok":
+    """Keep the best seed of each identified variant, breaking ties by job ID."""
+    best_by_key: Dict[tuple, Dict[str, Any]] = {}
+    for row in rows:
+        score = _num(row.get("score_val", row.get("score_best")))
+        if row.get("status") != "ok" or not row.get("task_id") or score is None:
             continue
-        task_id = str(row.get("task_id") or "")
-        trainer_id = str(row.get("trainer_id") or "")
-        resolved_optimizer = str(row.get("resolved_optimizer") or "")
-        if not task_id:
-            continue
-        key = f"{task_id}\x00{trainer_id}\x00{resolved_optimizer}"
+        key = tuple(str(row.get(k) or "") for k in _GROUP_FIELDS)
         current = best_by_key.get(key)
-        if current is None or _score(row.get("score_val")) > _score(current.get("score_val")):
-            best_by_key[key] = row
-
-    # Sort by task_id then descending score_val so the winner is listed first
-    # within each task group.
-    sorted_rows = sorted(
-        best_by_key.values(),
-        key=lambda r: (str(r.get("task_id") or ""), -_score(r.get("score_val"))),
-    )
+        if current is None or (-score, str(row.get("job_id"))) < (
+            -float(current["score_val"]), str(current.get("job_id"))
+        ):
+            best_by_key[key] = {**row, "score_val": score}
+    sorted_rows = sorted(best_by_key.values(), key=lambda row: (
+        str(row["task_id"]), str(row.get("evaluation_split")), -float(row["score_val"]), str(row.get("job_id"))
+    ))
     out: List[Dict[str, Any]] = []
     for rank, row in enumerate(sorted_rows, start=1):
-        out.append({
-            "rank": rank,
-            "task_id": row.get("task_id"),
-            "suite": row.get("suite"),
-            "job_id": row.get("job_id"),
-            "trainer_id": row.get("trainer_id"),
-            "resolved_optimizer": row.get("resolved_optimizer"),
-            "score_val": row.get("score_val"),
-            "score_test": row.get("score_test"),
-            "time_seconds": row.get("time_seconds"),
-        })
+        out.append({**{k: row.get(k) for k in LEADERBOARD_COLUMNS}, "rank": rank})
     return out
 
 
@@ -216,13 +199,15 @@ def _num(v: Any) -> Any:
         return None
     try:
         f = float(v)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     return f if f == f and f not in (float("inf"), float("-inf")) else None
 
 
+_GROUP_FIELDS = ("task_id", "trainer_id", "resolved_trainer", "resolved_optimizer", "variant", "evaluation_split")
+
 AGGREGATE_COLUMNS = [
-    "task_id", "trainer_id", "resolved_optimizer", "variant", "n_jobs", "n_ok", "n_not_ok", "statuses",
+    *_GROUP_FIELDS, "n_jobs", "n_ok", "n_not_ok", "statuses",
     "score_val_mean", "score_val_sd", "score_val_ci_low", "score_val_ci_high", "score_val_min", "score_val_max",
     "score_test_mean", "score_test_sd", "score_test_ci_low", "score_test_ci_high", "n_test",
     "gain_mean", "gain_sd", "time_seconds_mean", "total_tokens_sum",
@@ -253,7 +238,7 @@ def variant_label(params: Optional[Dict[str, Any]], eval_kwargs: Optional[Dict[s
 
 def aggregate_results(
     rows: List[Dict[str, Any]],
-    group_by: tuple = ("task_id", "trainer_id", "resolved_optimizer", "variant"),
+    group_by: tuple = _GROUP_FIELDS,
 ) -> List[Dict[str, Any]]:
     """Mean / SD / 95% CI over seeds, per group, from ``ok`` jobs only.
 

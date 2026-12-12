@@ -26,6 +26,7 @@ class TrainerSpec:
     id: str
     source: str
     available: bool
+    stub_only: bool = False
 
 
 _INTERNAL_TASKS = {
@@ -385,7 +386,19 @@ def discover_trainers() -> List[TrainerSpec]:
             available = True
             if trainer_id in _PRIORITY_SEARCH_EXAMPLE_TRAINERS and not priority_examples_supported:
                 available = False
-            specs[trainer_id] = TrainerSpec(id=trainer_id, source=obj.__module__, available=available)
+            backend = {"DSPyTrainer": "dspy", "OpenEvolveTrainer": "openevolve",
+                       "TextGradTrainer": "opto.optimizers.textgrad"}.get(trainer_id)
+            stub_only = False
+            if trainer_id == "OptimizeAnythingTrainer":
+                from trace_bench.trainers.optimize_anything_trainer import available_backends
+                available = bool(available_backends())
+            if backend:
+                try:
+                    importlib.import_module(backend)
+                except (ImportError, OSError):
+                    available = False
+                    stub_only = trainer_id != "DSPyTrainer"
+            specs[trainer_id] = TrainerSpec(id=trainer_id, source=obj.__module__, available=available, stub_only=stub_only)
     return sorted(specs.values(), key=lambda spec: spec.id)
 
 
@@ -466,6 +479,8 @@ def load_task_module(task_id: str, tasks_root: str | Path):
         ensure_hf_qa_importable()
         return importlib.import_module("hf_qa_loader")
 
+    if not task_id.startswith("llm4ad:"):
+        raise ValueError(f"Unknown task suite: {task_id.split(':', 1)[0]}")
     _ensure_gym_alias()
     ensure_llm4ad_importable(root)
     mapping = {spec.id.split(":", 1)[1]: spec.module for spec in discover_llm4ad(root)}
@@ -529,7 +544,9 @@ def _load_native_bundle(task_id: str, tasks_root: str | Path, eval_kwargs: Optio
         if task_id in {"veribench:all", _VERIBENCH_PLACEHOLDER}:
             raise NotImplementedError(_VERIBENCH_UNAVAILABLE)
         task_name = task_id.split(":", 1)[1]
-        bundle = build_veribench_bundle(task_name, eval_kwargs=eval_kwargs)
+        options = dict(eval_kwargs or {})
+        options.setdefault("allow_heuristic", False)
+        bundle = build_veribench_bundle(task_name, eval_kwargs=options)
         if not isinstance(bundle, dict):
             raise NotImplementedError(
                 f"veribench_unavailable: task '{task_name}' returned non-dict bundle"
@@ -554,12 +571,14 @@ def _load_native_bundle(task_id: str, tasks_root: str | Path, eval_kwargs: Optio
     # hf:bbeh/boolean_expressions → task_id="bbeh", subtask="boolean_expressions"
     if task_id.startswith("hf:"):
         hf_id = task_id.split(":", 1)[1]
-        if "/" in hf_id:
-            base_id, subtask = hf_id.split("/", 1)
-            merged_kwargs.setdefault("task_id", base_id)
-            merged_kwargs.setdefault("subtask", subtask)
-        else:
-            merged_kwargs.setdefault("task_id", hf_id)
+        base_id, _, subtask = hf_id.partition("/")
+        reserved = {"task_id": base_id}
+        if subtask:
+            reserved["subtask"] = subtask
+        for key, value in reserved.items():
+            if key in merged_kwargs and merged_kwargs[key] != value:
+                raise ValueError(f"eval_kwargs.{key} conflicts with the selected HF task")
+            merged_kwargs[key] = value
     bundle = mod.build_trace_problem(**merged_kwargs)
     required = {"param", "guide", "train_dataset", "optimizer_kwargs", "metadata"}
     missing = required - set(bundle.keys())

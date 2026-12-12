@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -14,7 +15,7 @@ import time
 
 @dataclass
 class HarborEvalResult:
-    score: float
+    score: float | None
     status: str
     job_dir: Path
     trial_dir: Optional[Path]
@@ -106,46 +107,26 @@ def build_harbor_cmd(
     return cmd, env
 
 
-def _latest_subdir(path: Path) -> Optional[Path]:
-    subs = [p for p in path.iterdir() if p.is_dir()]
-    if not subs:
-        return None
-    subs.sort(key=lambda p: p.stat().st_mtime, reverse=True)
-    return subs[0]
-
-
-def _find_job_dir(jobs_dir: Path, job_name: str) -> Path:
-    direct = jobs_dir / job_name
-    if direct.exists():
-        return direct
-
-    latest = _latest_subdir(jobs_dir)
-    if latest is None:
-        raise FileNotFoundError(f"No job directory created under {jobs_dir}")
-    return latest
-
-
-def _find_trial_dir(job_dir: Path) -> Optional[Path]:
-    trials = [p for p in job_dir.iterdir() if p.is_dir() and p.name.startswith("trial")]
-    if not trials:
-        troot = job_dir / "trials"
-        if troot.exists() and troot.is_dir():
-            trials = [p for p in troot.iterdir() if p.is_dir()]
-    if not trials:
-        # Harbor 0.6 writes trial directories as <task-name>__<short-id>.
-        trials = [
-            p for p in job_dir.iterdir() if p.is_dir() and (p / "result.json").exists()
-        ]
-    if not trials:
-        return None
-    trials.sort(key=lambda p: p.stat().st_mtime, reverse=True)
-    return trials[0]
+def _trial_dirs(job_dir: Path) -> list[Path]:
+    """Collect trial directories from both known layouts without guessing by date."""
+    if not job_dir.is_dir():
+        return []
+    trials = [
+        p for p in job_dir.iterdir()
+        if p.is_dir() and p.name != "trials" and (p.name.startswith("trial") or (p / "result.json").is_file())
+    ]
+    root = job_dir / "trials"
+    if root.is_dir():
+        trials.extend(p for p in root.iterdir() if p.is_dir())
+    return trials
 
 
 def _read_json(path: Path) -> Dict[str, Any]:
+    """Use an empty record to signal a missing or malformed Harbor result."""
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except Exception:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
         return {}
 
 
@@ -178,44 +159,47 @@ def _run_harbor_subprocess(
         )
 
 
-def _extract_score(job_result: Dict[str, Any], trial_result: Dict[str, Any]) -> float:
-    candidates: List[Any] = []
-    for d in (trial_result, job_result):
-        if not isinstance(d, dict):
-            continue
-        for key in (
-            "score",
-            "reward",
-            "resolved",
-            "success",
-            "passed",
-            "verified",
-            "ok",
-        ):
-            if key in d:
-                candidates.append(d[key])
-        summary = d.get("summary")
-        if isinstance(summary, dict):
-            for key in ("score", "reward", "resolved", "success"):
-                if key in summary:
-                    candidates.append(summary[key])
-
-    for val in candidates:
-        if isinstance(val, bool):
-            return 1.0 if val else 0.0
-        if isinstance(val, (int, float)):
-            return float(val)
-        if isinstance(val, str):
-            if val.lower() in {"true", "ok", "pass", "passed", "success"}:
-                return 1.0
-            if val.lower() in {"false", "fail", "failed"}:
-                return 0.0
-            try:
-                return float(val)
-            except Exception:
+def _extract_score(job_result: dict[str, Any], trial_result: dict[str, Any]) -> float | None:
+    """Read an unambiguous verifier reward or a legacy scalar, including zero."""
+    for record in (trial_result, job_result):
+        if "verifier_result" in record:
+            verifier = record["verifier_result"]
+            rewards = verifier.get("rewards") if isinstance(verifier, dict) else None
+            if not isinstance(rewards, dict) or set(rewards) != {"reward"}:
+                return None
+            value = rewards["reward"]
+        else:
+            keys = ("score", "reward", "resolved", "success", "passed", "verified", "ok")
+            values = [obj[k] for obj in (record, record.get("summary")) if isinstance(obj, dict)
+                      for k in keys if k in obj]
+            if not values:
                 continue
+            value = values[0]
+            if isinstance(value, str):
+                if value.lower() in {"true", "ok", "pass", "passed", "success"}:
+                    return 1.0
+                if value.lower() in {"false", "fail", "failed"}:
+                    return 0.0
+        try:
+            score = float(value)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        return score if math.isfinite(score) else None
+    return None
 
-    return 0.0
+
+def _completed(record: dict[str, Any]) -> bool:
+    """Check current and legacy progress counters for a single successful trial."""
+    if record.get("exception_info") or str(record.get("status", "ok")).lower() not in {
+        "ok", "success", "completed", "finished", "succeeded",
+    }:
+        return False
+    stats = record.get("stats", {})
+    if not isinstance(stats, dict) or record.get("n_total_trials", 1) != 1:
+        return False
+    errors = ("n_errors", "n_errored_trials", "n_cancelled_trials", "n_pending_trials", "n_running_trials")
+    return (all(stats.get(key, 0) in (0, "0") for key in errors)
+            and stats.get("n_completed_trials", 1) in (1, "1"))
 
 
 def run_harbor_eval(
@@ -261,106 +245,78 @@ def run_harbor_eval(
         extra_env=extra_env,
     )
 
-    start = time.time()
+    start = time.monotonic()
+    parser_diagnostic = ""
     proc = _run_harbor_subprocess(cmd, env=env, timeout_seconds=timeout_seconds)
 
-    # Compatibility fallback for Harbor 0.6.x builds that still expose dataset
-    # filtering as --include-task-name instead of --task-name. Keep
-    # build_harbor_cmd() on the documented/public flag while still allowing
-    # older CLIs to run real smoke tests.
-    if (
-        proc.returncode != 0
-        and dataset is not None
-        and task_path is None
-        and "--task-name" in cmd
-    ):
-        compat_cmd = list(cmd)
-        compat_cmd[compat_cmd.index("--task-name")] = "--include-task-name"
-        proc2 = _run_harbor_subprocess(
-            compat_cmd, env=env, timeout_seconds=timeout_seconds
-        )
-        if proc2.returncode == 0:
-            cmd, proc = compat_cmd, proc2
+    # Retry only a CLI parser rejection, before any agent can have run.
+    message = (proc.stderr or "").lower()
+    parser_error = proc.returncode == 2 and any(
+        text in message for text in ("no such option", "unrecognized arguments", "unknown option")
+    )
+    remaining = None if timeout_seconds is None else timeout_seconds - (time.monotonic() - start)
+    if (parser_error and dataset is not None and task_path is None and "--task-name" in cmd
+            and ("--task-name" in message or message.strip() == "no such option")
+            and (remaining is None or remaining > 0)):
+        parser_diagnostic = (proc.stderr or "").strip() + "\n"
+        cmd = list(cmd)
+        cmd[cmd.index("--task-name")] = "--include-task-name"
+        proc = _run_harbor_subprocess(cmd, env=env, timeout_seconds=remaining)
 
-    if proc.returncode != 0 and agent_import_path and ":" in agent_import_path:
-        mod, cls = agent_import_path.split(":", 1)
-        fallback_agent_name = cls if agent_name is None else agent_name
-        fallback_job_name = f"{job_name}-retry1"
-        try:
-            cmd2, env2 = build_harbor_cmd(
-                job_name=fallback_job_name,
-                jobs_dir=jobs_dir,
-                model_name=model_name,
-                env_type=env_type,
-                task_name=task_name,
-                dataset=dataset,
-                task_path=task_path,
-                agent_name=fallback_agent_name,
-                agent_import_path=mod,
-                agent_kwargs=agent_kwargs,
-                n_concurrent=n_concurrent,
-                quiet=quiet,
-                extra_env=extra_env,
-            )
-            proc2 = _run_harbor_subprocess(
-                cmd2, env=env2, timeout_seconds=timeout_seconds
-            )
-            if proc2.returncode == 0:
-                cmd, env, proc, job_name = cmd2, env2, proc2, fallback_job_name
-        except Exception:
-            pass
+    elapsed = time.monotonic() - start
 
-    elapsed = time.time() - start
-
-    try:
-        job_dir = _find_job_dir(jobs_dir, job_name)
-    except FileNotFoundError:
-        job_dir = jobs_dir / job_name
-    trial_dir = _find_trial_dir(job_dir) if job_dir.exists() else None
-
+    job_dir = jobs_dir / job_name
+    trials = _trial_dirs(job_dir)
+    trial_dir = trials[0] if len(trials) == 1 else None
     job_result = _read_json(job_dir / "result.json")
+    embedded = job_result.get("trial_results", [])
     trial_result: Dict[str, Any] = {}
     trajectory_path: Optional[Path] = None
     if trial_dir is not None:
         trial_result = _read_json(trial_dir / "result.json")
-        cand = list(trial_dir.glob("**/trajectory.json"))
-        trajectory_path = cand[0] if cand else None
+        trajectory_path = next(trial_dir.glob("**/trajectory.json"), None)
+    elif isinstance(embedded, list) and len(embedded) == 1 and isinstance(embedded[0], dict):
+        trial_result = embedded[0]
 
     score = _extract_score(job_result, trial_result)
-    has_trial_exception = bool(
-        isinstance(trial_result, dict) and trial_result.get("exception_info")
-    )
-    stats = job_result.get("stats") if isinstance(job_result, dict) else None
-    has_job_errors = bool(
-        isinstance(stats, dict) and int(stats.get("n_errored_trials") or 0) > 0
-    )
-    status = (
-        "ok"
-        if proc.returncode == 0 and not has_trial_exception and not has_job_errors
-        else "failed"
-    )
+    reason = None
+    if not job_result:
+        reason = "harbor_failed_without_job_result"
+    elif proc.returncode:
+        reason = "harbor_cli_failed"
+    elif len(trials) > 1 or not isinstance(embedded, list) or len(embedded) > 1:
+        reason = "ambiguous_harbor_trials"
+    elif (trial_dir or embedded) and not trial_result:
+        reason = "invalid_harbor_trial"
+    elif trial_result.get("task_name", task_name) != task_name:
+        reason = "unexpected_harbor_task"
+    elif not _completed(job_result) or not _completed(trial_result):
+        reason = "harbor_evaluation_failed"
+    elif score is None:
+        reason = "missing_or_invalid_harbor_reward"
 
-    if status == "failed" and not job_result:
-        job_result = {
-            "trace_bench": {
-                "failure_reason": "harbor_failed_without_job_result",
-                "returncode": proc.returncode,
-            }
-        }
+    if not reason and trial_dir and embedded:
+        inline = embedded[0]
+        if (not isinstance(inline, dict) or not _completed(inline)
+                or inline.get("task_name", task_name) != task_name
+                or _extract_score({}, inline) != score):
+            reason = "conflicting_harbor_trials"
 
-    if isinstance(job_result, dict) and "trace_bench" not in job_result:
-        job_result["trace_bench"] = {"wall_seconds": elapsed}
+    diagnostics: dict[str, Any] = {"wall_seconds": elapsed, "returncode": proc.returncode}
+    if reason:
+        diagnostics["failure_reason"] = reason
+    job_result["trace_bench"] = diagnostics
 
     return HarborEvalResult(
-        score=score,
-        status=status,
+        score=None if reason else score,
+        status="failed" if reason else "ok",
         job_dir=job_dir,
         trial_dir=trial_dir,
         job_result=job_result,
         trial_result=trial_result,
         trajectory_path=trajectory_path,
         stdout=proc.stdout,
-        stderr=proc.stderr,
+        stderr=parser_diagnostic + proc.stderr,
         cmd=cmd,
     )
 

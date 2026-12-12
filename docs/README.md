@@ -13,9 +13,8 @@ See [Validation Evidence](validation.md) for the exact commands and transcripts 
 ## Quick Start
 
 ```bash
-# Trace-Bench requires Trace/OpenTrace (`opto`) to be installed.
-# Option A: pip install trace-opt
-# Option B: editable sibling checkout: pip install -e ../OpenTrace
+pip install "git+https://github.com/AgentOpt/Trace.git@40f4596ebc739a1a0d0d014a559f1754c5359639"
+pip install -e ../OpenTrace
 
 pip install -e .
 trace-bench list-tasks

@@ -27,6 +27,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence
 
 from trace_bench.feedback import PRESET_TEMPLATES, render_feedback
 from trace_bench.hitl import _FEEDBACK_MODES, _SELECTION_MODES
+from trace_bench.hitl_loop import parameter_names, weighted_scalarizer
 
 __all__ = ["task_parameters", "default_session", "bench_config", "preview_feedback", "setup_tab_builder"]
 
@@ -38,10 +39,8 @@ def task_parameters(param: Any) -> List[Dict[str, Any]]:
     else:
         nodes = [param]
     out = []
-    for p in nodes:
-        if not getattr(p, "trainable", False):
-            continue
-        name = str(getattr(p, "name", "") or "").split(":", 1)[0]
+    nodes = [p for p in nodes if getattr(p, "trainable", False)]
+    for name, p in zip(parameter_names(nodes), nodes):
         data = getattr(p, "data", None)
         kind = "code" if callable(data) or "def " in str(data)[:200] else type(data).__name__
         out.append({"name": name, "type": kind, "description": str(getattr(p, "description", "") or ""),
@@ -85,11 +84,19 @@ def bench_config(session: Dict[str, Any], replay: Optional[str] = None, match: O
     """BenchRunner config for a session: an automatic variant, plus a replayed-human variant if ``replay``."""
     obj = session.get("objective") or {}
     eval_kwargs = dict(session.get("eval_kwargs") or {})
-    if obj.get("mode", "scalar") != "scalar":
-        eval_kwargs.update({"objective_mode": obj["mode"], "objective_weights": obj.get("weights") or {},
-                            "objective_minimize": list(obj.get("minimize") or [])})
+    mode = obj.get("mode", "scalar")
+    if mode not in {"scalar", "weighted", "pareto"}:
+        raise ValueError(f"Unknown objective mode {mode!r}")
+    if mode != "scalar":
+        weights, minimize = obj.get("weights", {}), obj.get("minimize", [])
+        weighted_scalarizer(weights, minimize)
+        prefix = "" if session["task"].startswith("dea:") else "objective_"
+        eval_kwargs.update({"objective_mode": mode, prefix + "weights": dict(weights),
+                            prefix + "minimize": list(minimize)})
     architectures = list(session.get("architectures") or ["native"])
     targets = list(session.get("targets") or [])
+    if not targets or set(targets) - set(session.get("available_targets", targets)):
+        raise ValueError("Select one or more valid targets")
     base: Dict[str, Any] = {}
     if architectures == ["native"]:
         base["trainable_params"] = targets
@@ -104,10 +111,31 @@ def bench_config(session: Dict[str, Any], replay: Optional[str] = None, match: O
     if replay and hf.get("policy", "never") != "never":
         variants.append({**base, "human_feedback": {**hf, "replay": replay, **({"match": match} if match else {})}})
     trainer_params = dict(session.get("trainer_params") or {})
+    seeds = session.get("seeds", [1])
+    if not seeds or any(type(seed) is not int for seed in seeds) or len(set(seeds)) != len(seeds):
+        raise ValueError("Seeds must be a non-empty list of distinct integers")
+    for key in ("steps", "candidates", "batch_size"):
+        if key in session and (type(session[key]) is not int or session[key] < 1):
+            raise ValueError(f"{key} must be a positive integer")
+    for name in session.get("trainers") or []:
+        controls = {}
+        if name == "PrioritySearch":
+            controls = {"steps": ("num_steps", "ps_steps"), "candidates": ("num_candidates", "ps_candidates"),
+                        "batch_size": ("batch_size", "train_batch_size")}
+        elif name == "OptimizeAnythingTrainer":
+            controls = {"steps": ("max_steps",), "batch_size": ("reflection_minibatch_size",)}
+        elif name in {"GEPA-Base", "GEPA-Beam", "GEPA-UCB"}:
+            controls = {"steps": ("num_iters" if name == "GEPA-Base" else "num_search_iterations", "gepa_iters"),
+                        "batch_size": ("train_batch_size", "gepa_train_bs")}
+        params = dict(trainer_params.get(name, {}))
+        for key, aliases in controls.items():
+            if key in session and not any(alias in params for alias in aliases):
+                params[aliases[0]] = session[key]
+        trainer_params[name] = params
     return {
         "runs_dir": runs_dir,
         "mode": session.get("mode", "stub"),
-        "seeds": list(session.get("seeds") or [1]),
+        "seeds": list(seeds),
         "tasks": [{"id": session["task"], "eval_kwargs": eval_kwargs if a == "native" else {**eval_kwargs, "architecture": a}}
                   for a in architectures],
         "trainers": [{"id": t, "params_variants": [{**trainer_params.get(t, {}), **v} for v in variants]}
@@ -184,7 +212,10 @@ def setup_tab_builder(
                                            label="Benchmark trainers")
             seeds = gr.Textbox(",".join(map(str, state["seeds"])), label="Seeds")
             steps = gr.Number(state["steps"], precision=0, label="Steps")
-            cands = gr.Number(state["candidates"], precision=0, label="Candidates per step")
+            cands = gr.Number(state["candidates"], precision=0, label="Candidates (live and PrioritySearch)")
+            batch = gr.Number(state["batch_size"], precision=0, label="Batch size")
+        gr.Markdown("Steps and batch size apply to live sessions, PrioritySearch, GEPA and OptimizeAnything. "
+                    "NoOp ignores search controls. Pareto is available for benchmark export only.")
         with gr.Row():
             start = gr.Button("Start session", variant="primary", interactive=on_start is not None)
             export = gr.Button("Show benchmark config")
@@ -194,21 +225,30 @@ def setup_tab_builder(
         yaml_box = gr.Code(language="yaml", label="Benchmark config (BenchRunner)")
 
         inputs = [targets, mode, weights, minimize, template, fb_mode, fb_k, sel_mode, sel_top, sel_margin,
-                  trainer_box, seeds, steps, cands, arch_box]
+                  trainer_box, seeds, steps, cands, batch, arch_box]
 
-        def collect(tg, md, w, mn, tpl, fm, fk, sm, st, smg, tr, sd, stp, cd, ar):
+        def collect(tg: list, md: str, w: str, mn: list, tpl: str, fm: str, fk: int, sm: str, st: int,
+                    smg: float, tr: list, sd: str, stp: int, cd: int, bs: int, ar: list) -> Dict[str, Any]:
+            """Validate editor values before replacing the pending setup."""
             try:
                 w = json.loads(w or "{}")
-            except ValueError:
-                w = {}
+                if not isinstance(w, dict):
+                    raise ValueError("Expected a mapping of metric names to weights")
+                if md != "scalar":
+                    weighted_scalarizer(w, mn or [])
+                parsed_seeds = [int(x) for x in str(sd).split(",")]
+                if any(type(n) is not int or n < 1 for n in (stp, cd, bs)):
+                    raise ValueError("Steps, candidates and batch size must be positive integers")
+            except (TypeError, ValueError) as exc:
+                raise gr.Error(f"Invalid optimisation settings. {exc}") from exc
             state.update({
                 "targets": list(tg or []), "feedback_template": tpl or "raw",
                 "objective": {"mode": md, "weights": w, "minimize": list(mn or [])},
                 "human_feedback": {**state["human_feedback"], "policy": fm, "k": int(fk or 0)},
                 "human_selection": {"policy": sm, "top_k": int(st or 1), "margin": float(smg or 0)},
-                "trainers": list(tr or []), "steps": int(stp or 1), "candidates": int(cd or 1),
+                "trainers": list(tr or []), "steps": stp, "candidates": cd, "batch_size": bs,
                 "architectures": list(ar or []) or ["native"],
-                "seeds": [int(x) for x in str(sd).replace(" ", "").split(",") if x.strip().lstrip("-").isdigit()],
+                "seeds": parsed_seeds,
             })
             return dict(state)
 

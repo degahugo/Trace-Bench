@@ -19,12 +19,13 @@ from __future__ import annotations
 
 import math
 import random
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Sequence
 
 __all__ = [
     "describe",
     "noise_floor",
     "paired_comparison",
+    "paired_evaluations",
     "student_t_sf",
     "student_t_ppf",
     "sign_test",
@@ -121,11 +122,19 @@ def student_t_ppf(q: float, df: float) -> float:
 
 def sign_test(wins: int, losses: int) -> float:
     """Exact two-sided binomial sign test p-value (ties excluded)."""
+    if any(type(n) is not int or n < 0 for n in (wins, losses)):
+        raise ValueError("wins and losses must be non-negative integers")
     n = wins + losses
     if n == 0:
         return 1.0
     k = min(wins, losses)
-    tail = sum(math.comb(n, i) for i in range(0, k + 1)) / 2.0 ** n
+    if n - 2 * k <= 1:
+        return 1.0
+    term = total = 1
+    for i in range(1, k + 1):
+        term = term * (n - i + 1) // i
+        total += term
+    tail = total / (1 << n)
     return min(1.0, 2.0 * tail)
 
 
@@ -169,6 +178,36 @@ def noise_floor(repeated_scores: Sequence[Any], confidence: float = 0.95) -> Dic
     return out
 
 
+def paired_evaluations(
+    left: dict[str, Any], right: dict[str, Any], *, external: bool = False, **kwargs: Any,
+) -> dict[str, Any]:
+    """Align score vectors by split and unique example ID before computing statistics."""
+    a, b = left.get("per_example"), right.get("per_example")
+    if not isinstance(a, list) or not isinstance(b, list) or not a or not b:
+        raise ValueError("no per-example scores for this split")
+    if len(a) != len(b):
+        raise ValueError(f"different example counts: {len(a)} vs {len(b)}")
+    if any(part.get("n", len(a)) != len(a) for part in (left, right)):
+        raise ValueError("inconsistent example counts")
+    if left.get("dataset") != right.get("dataset"):
+        raise ValueError("different evaluation splits")
+    if external and "example_ids" not in left and "example_ids" not in right:
+        # ExternalRunWriter historically accepts positionally paired vectors.
+        return {**paired_comparison(a, b, **kwargs), "identity_verified": False,
+                "warning": "External scores paired by position only. Example identity is unverified."}
+    if not isinstance(left.get("dataset"), str) or not left["dataset"].strip():
+        raise ValueError("missing evaluation split")
+    x, y = left.get("example_ids"), right.get("example_ids")
+    for ids in (x, y):
+        if (not isinstance(ids, list) or len(ids) != len(a)
+                or not all(isinstance(i, str) and i.strip() for i in ids) or len(set(ids)) != len(ids)):
+            raise ValueError("missing, invalid or duplicate example IDs")
+    if set(x) != set(y):
+        raise ValueError("different example IDs")
+    scores = dict(zip(y, b))
+    return {**paired_comparison(a, [scores[i] for i in x], **kwargs), "identity_verified": True}
+
+
 def paired_comparison(
     a: Sequence[Any],
     b: Sequence[Any],
@@ -209,8 +248,10 @@ def paired_comparison(
     out["df"] = n - 1
     if sd == 0.0:
         md = out["mean_diff"]
-        out.update(t=(0.0 if md == 0 else math.copysign(math.inf, md)), p_t=(1.0 if md == 0 else 0.0),
-                   ci_low=md, ci_high=md, d_z=(0.0 if md == 0 else math.copysign(math.inf, md)))
+        out.update(t=(0.0 if md == 0 else None), p_t=(1.0 if md == 0 else 0.0),
+                   ci_low=md, ci_high=md, d_z=(0.0 if md == 0 else None))
+        if md:
+            out["undefined_reason"] = "zero variance in paired differences"
         return out
     t = out["mean_diff"] / (sd / math.sqrt(n))
     out.update(t=t, p_t=min(1.0, 2.0 * student_t_sf(abs(t), n - 1)), d_z=out["mean_diff"] / sd)

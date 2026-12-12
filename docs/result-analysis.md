@@ -36,7 +36,7 @@ column -t -s, runs/<run_id>/leaderboard.csv | head -20
 
 ### Results CSV columns
 
-The full column list (from `trace_bench/results.py`):
+Key columns (from `trace_bench/results.py`):
 
 | Column | Type | Description |
 |--------|------|-------------|
@@ -47,17 +47,41 @@ The full column list (from `trace_bench/results.py`):
 | `trainer_id` | string | Trainer name (e.g. `PrioritySearch`) |
 | `seed` | int | Random seed used |
 | `status` | string | `ok`, `failed`, or `skipped` |
-| `score_initial` | float | Score before optimization |
-| `score_final` | float | Score at end of optimization |
-| `score_best` | float | Best score seen during optimization |
+| `score_val_initial` | float | Score before optimization |
+| `score_val_final` | float | Score at end of optimization |
+| `score_val` | float | Score of the selected candidate on the selection split |
+| `score_test` | float | Held-out score of that candidate when a test set is available |
+| `evaluation_split` | string | Selection dataset. Training scores are in-sample. |
+| `variant` | string | Experiment identity shared across seeds |
+| `resolved_trainer` | string | Algorithm actually used |
 | `time_seconds` | float | Wall-clock time for the job |
-| `prompt_tokens` | int | LLM prompt tokens consumed |
-| `completion_tokens` | int | LLM completion tokens consumed |
-| `total_tokens` | int | Total LLM tokens consumed |
+| `prompt_tokens` | int | Reported optimizer prompt tokens |
+| `completion_tokens` | int | Reported optimizer completion tokens |
+| `total_tokens` | int | Reported optimizer token total |
 | `feedback` | string | Trainer feedback message (if any) |
 
 Additional columns include `resolved_trainer_kwargs`, `resolved_optimizer_kwargs`,
 `eval_kwargs` (JSON strings), state file paths, and LLM provider details.
+
+The default Trace optimizer client records usage from each response. Separate
+clients contribute their own totals. Repeated references to the same client
+or ledger role count once. Zero can mean that the provider supplied no usage.
+These columns exclude agent and judge calls and cannot establish total spend.
+
+### Comparing the same examples
+
+The Compare tab uses `jobs/<job_id>/artifacts/evaluation.json`. Native
+evaluations store ordered `example_ids` as SHA-256 digests of the exact
+input and reference. Treat these hashes as potentially linkable across
+runs. Pairs must share a task, a dataset split and the same unique IDs.
+The comparison aligns reordered scores and reports an error for unverifiable
+native data. Individual scores remain available.
+
+For external runs, supply `dataset`, `per_example` and `example_ids` for
+each split. When both external records omit IDs, the existing positional
+comparison includes a warning and `identity_verified: false`. Pareto fronts
+in the UI are computed separately by task, selection split, selection rule
+and evaluation settings.
 
 ---
 
@@ -102,10 +126,10 @@ df = pd.read_csv("runs/<run_id>/results.csv")
 ok = df[df["status"] == "ok"]
 
 # Mean score by trainer
-print(ok.groupby("trainer_id")["score_best"].mean())
+print(ok.groupby("trainer_id")["score_val"].mean())
 
 # Mean score by trainer and suite
-print(ok.groupby(["suite", "trainer_id"])["score_best"].mean().unstack())
+print(ok.groupby(["suite", "trainer_id"])["score_val"].mean().unstack())
 ```
 
 ### Comparing trainers across tasks
@@ -116,11 +140,11 @@ import pandas as pd
 df = pd.read_csv("runs/<run_id>/results.csv")
 ok = df[df["status"] == "ok"]
 
-# Pivot: tasks as rows, trainers as columns, score_best as values
+# Pivot: tasks as rows, trainers as columns, score_val as values
 pivot = ok.pivot_table(
     index="task_id",
     columns="trainer_id",
-    values="score_best",
+    values="score_val",
     aggfunc="max",  # best across seeds
 )
 print(pivot)
@@ -140,7 +164,7 @@ df = pd.read_csv("runs/<run_id>/results.csv")
 ok = df[df["status"] == "ok"]
 
 # Score variance across seeds for each task+trainer
-variance = ok.groupby(["task_id", "trainer_id"])["score_best"].agg(["mean", "std", "count"])
+variance = ok.groupby(["task_id", "trainer_id"])["score_val"].agg(["mean", "std", "count"])
 print(variance.sort_values("std", ascending=False).head(20))
 ```
 
@@ -159,7 +183,7 @@ for run_path in runs_dir.iterdir():
 
 all_results = pd.concat(frames, ignore_index=True)
 print(f"Total jobs across all runs: {len(all_results)}")
-print(all_results.groupby("trainer_id")["score_best"].describe())
+print(all_results.groupby("trainer_id")["score_val"].describe())
 ```
 
 ### Token usage analysis
@@ -175,7 +199,7 @@ token_summary = ok.groupby("trainer_id")[["prompt_tokens", "completion_tokens", 
 print(token_summary)
 
 # Score-per-token efficiency
-ok["efficiency"] = ok["score_best"] / ok["total_tokens"].clip(lower=1)
+ok["efficiency"] = ok["score_val"] / ok["total_tokens"].clip(lower=1)
 print(ok.groupby("trainer_id")["efficiency"].mean())
 ```
 
@@ -197,8 +221,7 @@ frontiers of score vs. cost (tokens or time).
 
 ### Leaderboard interpretation
 
-The `leaderboard.csv` file picks the best-scoring job per task (among jobs
-with `status: ok`) and ranks tasks alphabetically. Each row contains:
+The leaderboard selects the highest finite selection score among successful seeds for each task, trainer, optimizer, variant and evaluation split. Ties use job ID. Compare variants on the same split. Use the aggregates to compare means across seeds.
 
 | Column | Description |
 |--------|-------------|
@@ -207,7 +230,7 @@ with `status: ok`) and ranks tasks alphabetically. Each row contains:
 | `suite` | Benchmark suite |
 | `job_id` | Winning job hash |
 | `trainer_id` | Winning trainer |
-| `score_best` | Highest score achieved |
+| `score_val` | Selected score for the winning seed |
 | `time_seconds` | Time taken by the winning job |
 
 To build a custom leaderboard (e.g. best by trainer rather than by task),

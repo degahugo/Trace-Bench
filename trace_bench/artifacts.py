@@ -2,8 +2,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 import csv
+import io
+import math
+import tempfile
+import uuid
 import json
 import os
 import re
@@ -109,21 +113,57 @@ class JobArtifacts:
         return self.artifacts_dir / "state_history.jsonl"
 
 
-def init_run_dir(runs_dir: str, run_id: str) -> RunArtifacts:
-    run_path = Path(runs_dir) / run_id
-    meta_dir = run_path / "meta"
-    jobs_dir = run_path / "jobs"
+def atomic_write_text(path: Path, text: str) -> None:
+    """Write ``text`` to ``path`` atomically (temp file in the same dir + rename)."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
+            f.write(text)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _child(root: Path, name: str) -> Path:
+    """Only allow direct non-symlink descendants of the artifact root."""
+    if (not isinstance(name, str) or name in {"", ".", ".."} or "/" in name or "\\" in name
+            or "\x00" in name or (root / name).is_symlink()):
+        raise ValueError("Invalid artifact path component")
+    return root / name
+
+
+def init_run_dir(runs_dir: str, run_id: str, *, exclusive: bool = False) -> RunArtifacts:
+    """Reserve automatic run directories exclusively, retaining explicit resume IDs."""
+    root = Path(runs_dir)
+    run_path = _child(root, run_id)
+    if exclusive:
+        try:
+            run_path.mkdir(parents=True)
+        except FileExistsError:
+            run_path = _child(root, f"{run_id}-{uuid.uuid4().hex[:8]}")
+            run_path.mkdir(parents=True)
+    meta_dir = _child(run_path, "meta")
+    jobs_dir = _child(run_path, "jobs")
     meta_dir.mkdir(parents=True, exist_ok=True)
     jobs_dir.mkdir(parents=True, exist_ok=True)
     return RunArtifacts(run_dir=run_path, meta_dir=meta_dir, jobs_dir=jobs_dir)
 
 
 def init_job_dir(run_artifacts: RunArtifacts, job_id: str) -> JobArtifacts:
-    job_dir = run_artifacts.jobs_dir / job_id
+    job_dir = _child(run_artifacts.jobs_dir, job_id)
     job_dir.mkdir(parents=True, exist_ok=True)
-    (job_dir / "artifacts").mkdir(parents=True, exist_ok=True)
-    (job_dir / "tb").mkdir(parents=True, exist_ok=True)
-    return JobArtifacts(job_dir=job_dir)
+    _child(job_dir, "artifacts").mkdir(parents=True, exist_ok=True)
+    _child(job_dir, "tb").mkdir(parents=True, exist_ok=True)
+    job = JobArtifacts(job_dir=job_dir)
+    for path in (job.events_jsonl, job.stdout_log, job.state_history_jsonl):
+        _child(path.parent, path.name)
+    return job
 
 
 def _dump_yaml_or_json(data: Dict[str, Any]) -> str:
@@ -135,7 +175,7 @@ def _dump_yaml_or_json(data: Dict[str, Any]) -> str:
 
 
 def write_config_snapshot(path: Path, data: Dict[str, Any]) -> None:
-    path.write_text(_dump_yaml_or_json(data), encoding="utf-8")
+    atomic_write_text(path, _dump_yaml_or_json(sanitize_for_json(data)))
 
 
 def _git_info() -> Dict[str, Any]:
@@ -179,7 +219,7 @@ def _is_allowed_env_key(key: str) -> bool:
 
 
 def _redact_env_value(key: str, value: str) -> str:
-    if any(token in key.upper() for token in _SENSITIVE_TOKENS):
+    if _CREDENTIAL.search(key) or any(token in key.upper() for token in _SENSITIVE_TOKENS):
         return "***REDACTED***"
     return value
 
@@ -197,15 +237,27 @@ def write_env_json(path: Path) -> None:
             "platform": platform.platform(),
         },
     }
-    path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    atomic_write_text(path, json.dumps(payload, indent=2))
 
 
 def write_git_json(path: Path) -> None:
-    path.write_text(json.dumps(_git_info(), indent=2), encoding="utf-8")
+    atomic_write_text(path, json.dumps(_git_info(), indent=2))
 
 
 _OBJECT_REPR_PATTERN = re.compile(r"<([^>]+) object at 0x[0-9A-Fa-f]+>")
-_SENSITIVE_FIELD_TOKENS = ("KEY", "TOKEN", "SECRET", "PASSWORD")
+_CREDENTIAL = re.compile(r"(?:^|[_-])(?:api[_-]?key|key|token|secret|password|authorization|credential|credentials|cookie)$", re.I)
+
+
+def reject_inline_credentials(value: Any) -> None:
+    """Require environment references before any snapshot or provider dispatch."""
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if _CREDENTIAL.search(str(key)) and item not in (None, ""):
+                raise ValueError("Inline credentials are unsupported. Use an environment variable reference.")
+            reject_inline_credentials(item)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            reject_inline_credentials(item)
 
 
 def _sanitize_string(value: str) -> str:
@@ -213,6 +265,8 @@ def _sanitize_string(value: str) -> str:
 
 
 def sanitize_for_json(value: Any) -> Any:
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
     if value is None or isinstance(value, (bool, int, float)):
         return value
     if isinstance(value, str):
@@ -223,7 +277,7 @@ def sanitize_for_json(value: Any) -> Any:
         sanitized: Dict[str, Any] = {}
         for key, item in value.items():
             key_str = str(key)
-            if any(token in key_str.upper() for token in _SENSITIVE_FIELD_TOKENS):
+            if _CREDENTIAL.search(key_str):
                 sanitized[key_str] = "***REDACTED***"
             else:
                 sanitized[key_str] = sanitize_for_json(item)
@@ -250,35 +304,40 @@ def sanitize_for_json(value: Any) -> Any:
 
 
 def _dump_json(payload: Dict[str, Any]) -> str:
-    return json.dumps(sanitize_for_json(payload), indent=2, ensure_ascii=False)
+    return json.dumps(sanitize_for_json(payload), indent=2, ensure_ascii=False, allow_nan=False)
 
 
 def write_manifest(path: Path, manifest: Dict[str, Any]) -> None:
-    path.write_text(_dump_json(manifest), encoding="utf-8")
+    atomic_write_text(path, _dump_json(manifest))
 
 
 def write_job_meta(path: Path, job_meta: Dict[str, Any]) -> None:
-    path.write_text(_dump_json(job_meta), encoding="utf-8")
+    atomic_write_text(path, _dump_json(job_meta))
 
 
 def write_job_results(path: Path, results: Dict[str, Any]) -> None:
-    path.write_text(_dump_json(results), encoding="utf-8")
+    atomic_write_text(path, _dump_json(results))
 
 
 def write_json(path: Path, payload: Dict[str, Any]) -> None:
-    path.write_text(_dump_json(payload), encoding="utf-8")
+    atomic_write_text(path, _dump_json(payload))
 
 
 def write_yaml(path: Path, payload: Dict[str, Any]) -> None:
-    try:
-        import yaml  # type: ignore
-        path.write_text(yaml.safe_dump(sanitize_for_json(payload), sort_keys=False), encoding="utf-8")
-    except Exception:
-        path.write_text(_dump_json(payload), encoding="utf-8")
+    atomic_write_text(path, _dump_yaml_or_json(sanitize_for_json(payload)))
 
 
 def write_files_index(path: Path, payload: Dict[str, Any]) -> None:
-    path.write_text(_dump_json(payload), encoding="utf-8")
+    atomic_write_text(path, _dump_json(payload))
+
+
+def write_csv(path: Path, columns: List[str], rows: List[Dict[str, Any]]) -> None:
+    """Publish a complete current table, including an empty header-only table."""
+    buf = io.StringIO()
+    writer = csv.DictWriter(buf, fieldnames=columns, extrasaction="ignore")
+    writer.writeheader()
+    writer.writerows(rows)
+    atomic_write_text(path, buf.getvalue())
 
 
 def append_results_csv(path: Path, fieldnames: List[str], row: Dict[str, Any]) -> None:
@@ -301,7 +360,7 @@ def append_state_event(path: Path, event: Dict[str, Any]) -> None:
 
 
 def write_summary(path: Path, summary: Dict[str, Any]) -> None:
-    path.write_text(_dump_json(summary), encoding="utf-8")
+    atomic_write_text(path, _dump_json(summary))
 
 
 __all__ = [

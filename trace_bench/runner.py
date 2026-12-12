@@ -1,13 +1,15 @@
 from __future__ import annotations
 
 import contextlib
+from copy import deepcopy
 
 from concurrent.futures import ThreadPoolExecutor, as_completed, Future
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
-import csv
+import hashlib
+import uuid
 import importlib
 import inspect
 import json
@@ -21,12 +23,16 @@ import time
 import traceback
 from contextlib import redirect_stdout, redirect_stderr
 
+from trace_bench._paths import DEFAULT_TASKS_ROOT
 from trace_bench.artifacts import (
     JobArtifacts,
     RunArtifacts,
     append_event,
     append_state_event,
+    _git_info,
+    reject_inline_credentials,
     append_results_csv,
+    write_csv,
     init_job_dir,
     init_run_dir,
     write_config_snapshot,
@@ -41,7 +47,7 @@ from trace_bench.artifacts import (
     write_files_index,
 )
 from trace_bench.config import RunConfig, TaskConfig, TrainerConfig
-from trace_bench.matrix import JobSpec, compute_run_id, expand_matrix
+from trace_bench.matrix import JobSpec, compute_run_id, expand_matrix, _stable_hash
 from trace_bench.registry import (
     expand_special_tasks,
     load_task_bundle,
@@ -50,6 +56,8 @@ from trace_bench.registry import (
 from trace_bench.resolve import merge_kwargs, resolve_trainer_kwargs
 from trace_bench.results import (
     AGGREGATE_COLUMNS,
+    LEADERBOARD_COLUMNS,
+    _num,
     aggregate_results,
     variant_label,
     RESULT_COLUMNS,
@@ -59,8 +67,9 @@ from trace_bench.results import (
     summarize_results,
 )
 
-from trace_bench.integrations.mlflow_client import log_job_result, log_run_end, log_run_start
+from trace_bench.integrations.mlflow_client import MLflowRunContext, log_job_result, log_run_end, log_run_start
 from trace_bench.null_logger import NullLogger
+from trace_bench.usage import MeteredLLM, UsageLedger, token_counts
 
 
 logger = logging.getLogger(__name__)
@@ -104,12 +113,10 @@ _TRAINER_ALIASES_REV: Dict[str, str] = {
 
 
 def _trainer_resolution(name: str) -> Dict[str, Any]:
-    """What a trainer id actually resolves to, for provenance in job_meta.
+    """Record the requested trainer and available implementation in job_meta.
 
     ``GEPA-*`` aliases target ``opto.features.gepa``, which only some OpenTrace
-    branches ship; elsewhere they silently resolve to ``ParetobasedPS``. Record
-    the class that ran and flag the fallback, so results are not reported as
-    GEPA when they are not.
+    branches ship. Running the ParetobasedPS fallback requires explicit opt-in.
     """
     algo = _resolve_algorithm(name)
     if isinstance(algo, type):
@@ -125,7 +132,7 @@ def _trainer_resolution(name: str) -> Dict[str, Any]:
     if fallback:
         out["note"] = (
             f"{name} requested but {_ALGORITHM_MAP[name][0]} is not installed; "
-            f"ran {_GEPA_COMPAT_FALLBACK[1]} instead. For GEPA on any OpenTrace version use "
+            f"the optional fallback is {_GEPA_COMPAT_FALLBACK[1]}. For portable GEPA use "
             "OptimizeAnythingTrainer (OpenTrace experimental optimize_anything or the gepa package)."
         )
     return out
@@ -205,12 +212,18 @@ class RunSummary:
     run_id: str
     results: List[Dict[str, Any]]
 
+    def outcome(self) -> Tuple[str, int]:
+        """Report empty, failed, skipped and successful runs consistently."""
+        counts = summarize_results(self.results)["counts"]
+        failed = any(n for status, n in counts.items() if status not in {"ok", "skipped"})
+        return ", ".join(f"{n} {key}" for key, n in counts.items()), 1 if failed else (0 if counts["ok"] else 2)
+
 
 # ---------------------------------------------------------------------------
 # Helper functions
 # ---------------------------------------------------------------------------
 
-def _apply_llm_config(llm_cfg: Dict[str, Any]) -> None:
+def _apply_llm_config(llm_cfg: dict[str, Any], *, mode: str = "real") -> None:
     llm_cfg = dict(llm_cfg or {})
     provider = str(llm_cfg.get("provider") or "").lower()
     base_url = str(llm_cfg.get("base_url") or llm_cfg.get("api_base") or "")
@@ -237,7 +250,7 @@ def _apply_llm_config(llm_cfg: Dict[str, Any]) -> None:
     # Override via `llm.dspy_model` in the run YAML if you need a different
     # model string for DSPy (e.g. "gemini/gemini-3-flash-preview") vs Trace.
     # If omitted, `llm.model` is used with an auto-added provider prefix.
-    if model:
+    if model and mode == "real":
         try:
             import dspy as _dspy  # optional dependency
 
@@ -269,12 +282,15 @@ def _apply_llm_config(llm_cfg: Dict[str, Any]) -> None:
             pass  # DSPy not installed or config failed — not fatal
 
 
-def _current_llm_meta() -> Dict[str, str]:
-    base = os.environ.get("OPENAI_BASE_URL") or os.environ.get("OPENAI_API_BASE") or ""
+def _current_llm_meta(llm: dict[str, Any] | None = None) -> dict[str, str]:
+    """Use explicit run settings before falling back to environment defaults."""
+    llm = llm or {}
+    base = str(llm.get("base_url") or llm.get("api_base") or os.getenv("OPENAI_BASE_URL")
+               or os.getenv("OPENAI_API_BASE") or "")
     provider = "openrouter" if "openrouter.ai" in base else ("openai" if base else "")
     return {
-        "llm_provider": provider,
-        "llm_model": os.environ.get("TRACE_LITELLM_MODEL", ""),
+        "llm_provider": str(llm.get("provider") or provider).lower(),
+        "llm_model": str(llm.get("model") or os.getenv("TRACE_LITELLM_MODEL", "")),
         "llm_base_url": base,
     }
 
@@ -329,14 +345,26 @@ def _make_optimizer_litellm(litellm_cls: Any, model: str) -> Any:
     return llm
 
 
+def _state_value(value: Any) -> Any:
+    """Detach container values without copying opaque client or model objects."""
+    return deepcopy(value) if isinstance(value, (dict, list, tuple, set, bytearray)) else value
+
+
 def _snapshot_model_state(model: Any) -> Dict[str, Any]:
     def _node_state(node: Any, idx: int | None = None) -> Dict[str, Any]:
-        return {
+        """Distinguish a legitimate null parameter from a program without data."""
+        entry = {
             "index": idx,
             "name": getattr(node, "name", None),
             "trainable": getattr(node, "trainable", None),
-            "value": getattr(node, "data", None),
         }
+        if hasattr(node, "data"):
+            try:
+                entry["value"] = _state_value(node.data)
+            except Exception as exc:
+                logger.warning("Cannot snapshot parameter %s (%s)", idx, type(exc).__name__)
+                entry["restorable"] = False
+        return entry
 
     if isinstance(model, ParameterNode):
         return {"kind": "ParameterNode", "parameter": _node_state(model)}
@@ -381,38 +409,37 @@ def _set_param_value(param: Any, value: Any) -> bool:
 
 
 def _apply_model_state(model: Any, state: Dict[str, Any]) -> int:
-    """Restore a model to a previously snapshotted state in-place.
-
-    Works for Trace ``ParameterNode`` and models with a ``parameters()``
-    method.  For DSPy agents the snapshot stores ``value=None`` so this
-    becomes a safe no-op (DSPy compile already selects the best candidate).
-    Returns the number of parameters restored.
-    """
-    restored = 0
+    """Restore matching data-bearing parameters, rejecting changed layouts."""
     if isinstance(model, ParameterNode):
-        value = (state.get("parameter") or {}).get("value")
-        if value is not None:
-            restored += int(_set_param_value(model, value))
-    elif hasattr(model, "parameters"):
-        try:
-            params = list(model.parameters())
-        except Exception:
+        params, entries = [model], [state.get("parameter") or {}]
+    else:
+        entries = state.get("parameters") or []
+        if not entries:
             return 0
-        for entry in state.get("parameters") or []:
-            idx = entry.get("index")
-            value = entry.get("value")
-            if idx is not None and value is not None and idx < len(params):
-                restored += int(_set_param_value(params[idx], value))
-    return restored
+        params = list(model.parameters())
+        by_index = {entry.get("index"): entry for entry in entries}
+        if len(by_index) != len(entries) or set(by_index) != set(range(len(params))):
+            raise ValueError("Cannot restore selected state with missing or duplicate parameter indices")
+        entries = [by_index[i] for i in range(len(params))]
+    if any(entry.get("restorable") is False for entry in entries):
+        raise ValueError("Cannot restore selected state with a noncopyable parameter")
+    if len(params) != len(entries) or any(
+        "name" in entry and entry["name"] != getattr(param, "name", None)
+        for param, entry in zip(params, entries)
+    ):
+        raise ValueError("Cannot restore selected state after a parameter layout change")
+    return sum(
+        _set_param_value(param, _state_value(entry["value"]))
+        for param, entry in zip(params, entries) if "value" in entry
+    )
 
 
 def _select_best_state(initial_state: Dict[str, Any], final_state: Dict[str, Any], score_initial: Any, score_final: Any) -> Dict[str, Any]:
-    try:
-        if score_final is not None and score_initial is not None and float(score_final) >= float(score_initial):
-            return final_state
-    except Exception:
-        pass
-    return initial_state or final_state
+    """Return the best finite candidate, preferring the final state on a tie."""
+    a, b = _num(score_initial), _num(score_final)
+    if a is None and b is None:
+        raise ValueError("No valid validation score")
+    return final_state if b is not None and (a is None or b >= a) else initial_state
 
 
 def _choose_best(
@@ -431,12 +458,12 @@ def _choose_best(
     is used (``opto.trainer.objectives.select_best``; ties keep the final
     state), so the reported best state matches the stated objective.
     """
-    si, sf = initial.get("score"), final.get("score")
+    si, sf = _num(initial.get("score")), _num(final.get("score"))
     cfg = bundle.get("objective_config")
     mi, mf = initial.get("metrics"), final.get("metrics")
     mode = getattr(cfg, "mode", None)
     fallback_note = ""
-    if mode in ("weighted", "pareto") and isinstance(mi, dict) and isinstance(mf, dict) and mi and mf:
+    if si is not None and sf is not None and mode in ("weighted", "pareto") and isinstance(mi, dict) and isinstance(mf, dict) and mi and mf:
         try:
             from opto.trainer.objectives import select_best
 
@@ -451,10 +478,7 @@ def _choose_best(
         except Exception as exc:
             fallback_note = f"objective selection failed ({type(exc).__name__}: {exc}); scalar rule used"
     best = _select_best_state(initial_state, final_state, si, sf)
-    if isinstance(si, (int, float)) and isinstance(sf, (int, float)):
-        score_val = max(si, sf)
-    else:
-        score_val = sf if sf is not None else si
+    score_val = sf if best is final_state else si
     selection = {"rule": "scalar_max", "chosen": "final" if best is final_state else "initial"}
     if fallback_note:
         selection["note"] = fallback_note
@@ -465,7 +489,7 @@ def _evaluation_record(
     initial: Dict[str, Any], final: Dict[str, Any], test: Optional[Dict[str, Any]], selection: Dict[str, Any],
 ) -> Dict[str, Any]:
     """Per-example and per-metric evaluation details persisted per job."""
-    keep = ("dataset", "n", "score", "per_example", "metrics", "metrics_error", "per_example_metrics")
+    keep = ("dataset", "n", "score", "example_ids", "per_example", "metrics", "metrics_error", "per_example_metrics")
     rec: Dict[str, Any] = {
         "val_initial": {k: initial.get(k) for k in keep if k in initial},
         "val_final": {k: final.get(k) for k in keep if k in final},
@@ -476,11 +500,11 @@ def _evaluation_record(
     a, b = initial.get("per_example"), final.get("per_example")
     if isinstance(a, list) and isinstance(b, list) and len(a) == len(b) and a:
         try:
-            from trace_bench.stats import paired_comparison
+            from trace_bench.stats import paired_evaluations
 
-            rec["val_final_vs_initial"] = paired_comparison(a, b, n_boot=2000, seed=0)
-        except Exception:
-            pass
+            rec["val_final_vs_initial"] = paired_evaluations(initial, final, n_boot=2000, seed=0)
+        except (ValueError, ArithmeticError) as exc:
+            rec["comparison_error"] = str(exc)
     return rec
 
 
@@ -513,33 +537,39 @@ def _state_rel_paths(job_id: str) -> Dict[str, str]:
 
 
 def _extract_token_usage(value: Any) -> Dict[str, int]:
-    prompt = completion = total = 0
-    candidates = []
-    if isinstance(value, dict):
-        candidates.extend([value, value.get("usage"), value.get("last_usage"), value.get("token_usage")])
-    else:
-        for attr in ("usage", "last_usage", "token_usage", "stats"):
+    """Sum independent optimizer clients once, including shared ledger roles."""
+    totals = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+    seen: set[tuple[int, str | None]] = set()
+
+    def collect(item: Any) -> None:
+        """Traverse only optimizer configs, avoiding arbitrary provider internals."""
+        key = (id(item.ledger), item.role) if isinstance(item, MeteredLLM) else (id(item), None)
+        if key in seen:
+            return
+        seen.add(key)
+        if isinstance(item, (list, tuple)):
+            for child in item:
+                collect(child)
+            return
+        if isinstance(item, MeteredLLM):
+            item = item.ledger.summary().get(item.role, {})
+        for attr in (None, "usage", "token_usage", "stats", "last_usage"):
             try:
-                candidates.append(getattr(value, attr))
-            except Exception:
-                pass
-    for candidate in candidates:
-        if isinstance(candidate, dict):
-            try:
-                prompt = max(prompt, int(candidate.get("prompt_tokens") or 0))
-            except Exception:
-                pass
-            try:
-                completion = max(completion, int(candidate.get("completion_tokens") or 0))
-            except Exception:
-                pass
-            try:
-                total = max(total, int(candidate.get("total_tokens") or 0))
-            except Exception:
-                pass
-    if total == 0:
-        total = prompt + completion
-    return {"prompt_tokens": prompt, "completion_tokens": completion, "total_tokens": total}
+                data = item if attr is None else (item.get(attr) if isinstance(item, dict) else getattr(item, attr, None))
+                prompt, completion, total = token_counts(data)
+            except Exception as exc:
+                logger.warning("Optimizer usage unavailable (%s)", type(exc).__name__)
+                continue
+            if total:
+                totals["prompt_tokens"] += prompt
+                totals["completion_tokens"] += completion
+                totals["total_tokens"] += total
+                return
+        if isinstance(item, dict) and "llm" in item:
+            collect(item["llm"])
+
+    collect(value)
+    return totals
 
 
 def _extract_response(model: Any, input_value: Any) -> Any:
@@ -551,34 +581,24 @@ def _extract_response(model: Any, input_value: Any) -> Any:
     return getattr(model, "data", model)
 
 
+def _stub_llm(bundle: dict[str, Any], key: str) -> Any:
+    """Prefer the task's offline client, falling back to a deterministic response."""
+    if bundle.get(key) is not None:
+        return bundle[key]
+    from opto.utils.llm import DummyLLM
+
+    return DummyLLM(lambda *args, **kwargs: '{"suggestion": {}}')
+
+
 def _stub_bundle(bundle: Dict[str, Any], mode: str) -> None:
-    """Replace param.llm with a DummyLLM when mode is 'stub'.
-
-    Must be called before any evaluation (including the initial score snapshot)
-    so that no real LLM calls are made during the entire job.  The same bundle
-    dict is shared between the initial eval, training, and final eval, so a
-    single call here covers all three.
-    """
-    if mode != "stub":
-        return
-    try:
-        from opto.utils.llm import DummyLLM
-
-        def _dummy_response(*_args, **_kwargs):
-            return '{"suggestion": {}}'
-
-        # A task may ship its own offline stand-in (``bundle["stub_llm"]``),
-        # e.g. a rule-based LLM whose answers depend on the trainable prompts,
-        # so that stub runs show optimisation instead of a constant output.
-        dummy = bundle.get("stub_llm") or DummyLLM(_dummy_response)
-        param = bundle.get("param")
-        if param is not None and hasattr(param, "llm"):
-            try:
-                object.__setattr__(param, "llm", dummy)
-            except Exception:
-                param.llm = dummy
-    except Exception:
-        pass
+    """Replace the agent client before baseline evaluation in stub mode."""
+    param = bundle.get("param")
+    if mode == "stub" and hasattr(param, "llm"):
+        dummy = _stub_llm(bundle, "stub_llm")
+        try:
+            object.__setattr__(param, "llm", dummy)
+        except (AttributeError, TypeError):
+            param.llm = dummy
 
 
 def _guide_eval_context(guide: Any):
@@ -606,35 +626,51 @@ def _score_dataset_impl(bundle: Dict[str, Any], dataset: Dict[str, Any], dataset
     guide = bundle["guide"]
     inputs = dataset.get("inputs") or []
     infos = dataset.get("infos") or dataset.get("info") or []
-    n = min(len(inputs), len(infos))
-    if n <= 0:
-        return {"score": None, "feedback": f"{dataset_name}: empty_dataset"}
+    n = len(inputs)
+    if n == 0 or n != len(infos):
+        raise ValueError(f"{dataset_name}: expected non-empty matching inputs and infos, got {n} and {len(infos)}")
 
+    from trace_bench.checks import example_ids
+
+    ids = example_ids(inputs, infos)
     scores: List[float] = []
     feedbacks: List[str] = []
     want_metrics = _guide_has_score_dict(guide)
+    objective = bundle.get("objective_config")
+    required = set(getattr(objective, "required_metrics", ()))
+    if getattr(objective, "mode", None) in ("weighted", "pareto"):
+        required.update(getattr(objective, "weights", {}) or {})
+        required.update(getattr(objective, "pareto_metrics", ()) or ())
+        if not want_metrics:
+            raise ValueError(f"{dataset_name}: objective requires metric output")
     score_dicts: List[Dict[str, float]] = []
     metrics_error: Optional[str] = None
     for i in range(n):
         task_input = inputs[i]
         task_info = infos[i]
         response = _extract_response(bundle["param"], task_input)
-        try:
+        combined = getattr(guide, "evaluate_with_metrics", None)
+        if combined is not None:
+            score, feedback, sd = combined(task_input, response, task_info)
+        else:
             score, feedback = guide(task_input, response, task_info)
-        except Exception as exc:
-            if bundle.get("strict_evaluation"):
-                raise
-            return {"score": None, "feedback": f"{dataset_name}: eval_error[{i}]: {exc}"}
-        try:
-            scores.append(float(score))
-        except Exception:
-            return {"score": score, "feedback": f"{dataset_name}: non_numeric_score[{i}]: {feedback}"}
+        value = _num(score)
+        if value is None:
+            raise ValueError(f"{dataset_name}: expected finite numeric score at example {i}")
+        scores.append(value)
         feedbacks.append(str(feedback))
         if want_metrics and metrics_error is None:
             try:
-                sd = guide.get_score_dict(task_input, response, task_info)
+                if combined is None:
+                    sd = guide.get_score_dict(task_input, response, task_info)
+                if required - sd.keys():
+                    raise ValueError(f"{dataset_name}: missing objective metrics {sorted(required - sd.keys())}")
+                if any(_num(v) is None for v in sd.values()):
+                    raise ValueError(f"{dataset_name}: non-finite metric at example {i}")
                 score_dicts.append({str(k): float(v) for k, v in dict(sd).items()})
             except Exception as exc:
+                if required or getattr(objective, "mode", None) in ("weighted", "pareto"):
+                    raise
                 metrics_error = f"{type(exc).__name__}: {exc}"
 
     out: Dict[str, Any] = {
@@ -643,6 +679,7 @@ def _score_dataset_impl(bundle: Dict[str, Any], dataset: Dict[str, Any], dataset
         "dataset": dataset_name,
         "n": len(scores),
         "per_example": scores,
+        "example_ids": ids,
     }
     if want_metrics:
         if metrics_error is None and score_dicts:
@@ -681,8 +718,7 @@ def _evaluation_dataset(bundle: Dict[str, Any]) -> Tuple[str, Dict[str, Any]]:
         dataset = bundle.get(name)
         if not isinstance(dataset, dict):
             continue
-        if dataset.get("inputs") and (dataset.get("infos") or dataset.get("info")):
-            return name, dataset
+        return name, dataset
     return "train_dataset", bundle.get("train_dataset", {})
 
 
@@ -739,20 +775,12 @@ def _train_bundle(
         }
 
     if mode == "stub":
-        try:
-            from opto.utils.llm import DummyLLM
-
-            def _dummy_response(*_args, **_kwargs):
-                return '{"suggestion": {}}'
-
-            dummy = bundle.get("stub_optimizer_llm") or DummyLLM(_dummy_response)
-            if isinstance(optimizer_kwargs, list):
-                for item in optimizer_kwargs:
-                    item.setdefault("llm", dummy)
-            elif isinstance(optimizer_kwargs, dict):
-                optimizer_kwargs.setdefault("llm", dummy)
-        except Exception:
-            pass
+        dummy = _stub_llm(bundle, "stub_optimizer_llm")
+        if isinstance(optimizer_kwargs, list):
+            for item in optimizer_kwargs:
+                item.setdefault("llm", dummy)
+        elif isinstance(optimizer_kwargs, dict):
+            optimizer_kwargs.setdefault("llm", dummy)
 
     # Note: param.llm is already stubbed before _evaluate_bundle by
     # _stub_bundle() — no additional agent patching needed here.
@@ -771,7 +799,7 @@ def _train_bundle(
             # LiteLLM needs "gemini/<model>" prefix to call Gemini via its SDK
             if litellm_model and "/" not in litellm_model and "gemini" in litellm_model.lower():
                 litellm_model = f"gemini/{litellm_model}"
-            opt_llm = _make_optimizer_litellm(LiteLLM, litellm_model)
+            opt_llm = MeteredLLM(_make_optimizer_litellm(LiteLLM, litellm_model), UsageLedger(), "optimizer")
             if isinstance(optimizer_kwargs, list):
                 for item in optimizer_kwargs:
                     item.setdefault("llm", opt_llm)
@@ -782,8 +810,9 @@ def _train_bundle(
 
     uses_trace_optimizer = getattr(algo, "USES_TRACE_OPTIMIZER", True)
 
-    if not uses_trace_optimizer:
-        kwargs.setdefault("mode", mode)
+    if not uses_trace_optimizer and (mode == "stub" or "mode" not in kwargs):
+        # A real run may opt down to an offline trainer, never the reverse.
+        kwargs["mode"] = mode
 
     # Keep backward-compatible DSPy stub support, but do not leak DSPy-only
     # kwargs into unrelated external trainers.
@@ -822,7 +851,7 @@ def _train_bundle(
             bundle["param"] = getattr(trainer_instance, "param", bundle["param"])
             return result if isinstance(result, dict) else {}
         else:
-            opto_trainer.train(
+            result = opto_trainer.train(
                 model=bundle["param"],
                 train_dataset=bundle["train_dataset"],
                 algorithm=algo,
@@ -834,14 +863,18 @@ def _train_bundle(
                 logger_kwargs=logger_kwargs,
                 **kwargs,
             )
-            return {}
+            return result if isinstance(result, dict) else {}
 
     serializable_kwargs = _serializable_kwargs()
 
     try:
         trainer_overrides = _call_train()
+        status = trainer_overrides.get("status", "ok")
+        if status not in ("ok", "failed", "skipped", "timeout", "budget_exceeded"):
+            raise ValueError("Unknown trainer status")
         return {
-            "status": "ok",
+            "status": status,
+            "error": trainer_overrides.get("error") or trainer_overrides.get("feedback") or status,
             "resolved_optimizer": trainer_overrides.get("resolved_optimizer") or runtime["resolved_optimizer"],
             "resolved_guide": runtime["resolved_guide"],
             "resolved_logger": runtime["resolved_logger"],
@@ -938,14 +971,17 @@ def _select_trainables(
     else:
         raise ValueError(f"trainable_params/frozen_params not supported for {type(model).__name__}")
     trainable = [p for p in params if getattr(p, "trainable", False)]
+    from trace_bench.hitl_loop import parameter_names
+
     names = {id(p): str(getattr(p, "name", "") or "") for p in trainable}
+    labels = dict(zip(map(id, trainable), parameter_names(trainable)))
 
     def match(p: Any, wanted: List[str]) -> bool:
-        n = names[id(p)]
-        return n in wanted or n.split(":", 1)[0] in wanted
+        """Accept explicit Trace names and stable session labels."""
+        return names[id(p)] in wanted or labels[id(p)] in wanted
 
     for label, wanted in (("trainable_params", include), ("frozen_params", exclude)):
-        unknown = [w for w in wanted if not any(names[id(p)] == w or names[id(p)].split(":", 1)[0] == w for p in trainable)]
+        unknown = [w for w in wanted if not any(match(p, [w]) for p in trainable)]
         if unknown:
             raise ValueError(f"{label}: unknown parameter(s) {unknown}; trainable: {sorted(names.values())}")
     keep = [p for p in trainable if (not include or match(p, include)) and not match(p, exclude)]
@@ -991,14 +1027,10 @@ def _apply_guide_wrappers(bundle: Dict[str, Any], params: Dict[str, Any], job_di
         applied["feedback_template"] = str(template)
     hf = (params or {}).get("human_feedback")
     if hf:
-        from trace_bench.hitl import DecisionLog, FeedbackPolicy, HumanFeedbackGuide, HumanGate, ReplayResponder
+        from trace_bench.hitl import DecisionLog, HumanFeedbackGuide, HumanGate, ReplayResponder, replay_policy
 
-        hf = dict(hf) if isinstance(hf, dict) else {"policy": str(hf)}
-        policy = FeedbackPolicy(**{k: hf[k] for k in ("k", "patience", "min_delta", "threshold") if k in hf},
-                                mode=str(hf.get("policy", "first_k")))
-        replay = hf.get("replay")
-        if not replay:
-            raise ValueError("human_feedback needs 'replay': a decision log (JSONL) to replay")
+        policy = replay_policy(hf)
+        replay = hf["replay"]
         responder = ReplayResponder(DecisionLog.read(replay), kind="feedback", match=hf.get("match"),
                                     reuse=bool(hf.get("reuse", False)))
         log_path = (Path(job_dir) / "artifacts" / "decisions.jsonl") if job_dir else None
@@ -1214,6 +1246,60 @@ def _trainer_config_from_dict(d: Dict[str, Any]) -> TrainerConfig:
     )
 
 
+def _train_and_evaluate(
+    bundle: Dict[str, Any], trainer: TrainerConfig, params: Dict[str, Any], mode: str,
+) -> Dict[str, Any]:
+    """Keep the DSPy offline client active across all scoring and compilation."""
+    if mode == "stub" and trainer.id == "DSPyTrainer":
+        from trace_bench.trainers.dspy_trainer import _make_stub_lm
+
+        lm = params.get("dspy_lm")
+        if lm is None or (isinstance(lm, str) and lm.lower() == "stub"):
+            lm = _make_stub_lm()
+        import dspy
+
+        with dspy.settings.context(lm=lm):
+            return _train_and_evaluate_impl(bundle, trainer, {**params, "dspy_lm": lm}, mode)
+    return _train_and_evaluate_impl(bundle, trainer, params, mode)
+
+
+def _train_and_evaluate_impl(
+    bundle: dict[str, Any], trainer: TrainerConfig, params: dict[str, Any], mode: str,
+) -> dict[str, Any]:
+    """Run the same selection and held-out evaluation in either execution path."""
+    initial_model = bundle["param"]
+    initial_state = _snapshot_model_state(initial_model)
+    initial = _evaluate_bundle(bundle)
+    trained = _train_bundle(bundle, trainer, params, mode)
+    result = {k: v for k, v in trained.items() if k.startswith("resolved_")}
+    result.update(status=trained.get("status", "ok"), initial_state=initial_state,
+                  score_val_initial=initial["score"], evaluation_split=initial["dataset"])
+    result["evaluator"] = bundle.get("metadata", {}).get("evaluator")
+    result.update(_extract_token_usage(result.get("resolved_optimizer_kwargs")))
+    if result["status"] != "ok":
+        result["feedback"] = f"training_error: {trained.get('error', result['status'])}"
+        return result
+
+    final = _evaluate_bundle(bundle)
+    final_state = _snapshot_model_state(bundle["param"])
+    best, score, selection = _choose_best(bundle, initial, final, initial_state, final_state)
+    test = None
+    if bundle.get("test_dataset") is not None:
+        if best is initial_state:
+            bundle["param"] = initial_model
+            entries = [best["parameter"]] if "parameter" in best else best.get("parameters", [])
+            expected = sum("value" in entry for entry in entries)
+            if _apply_model_state(initial_model, best) != expected:
+                raise ValueError("Could not restore all parameters of the selected state")
+        test = _score_dataset(bundle, bundle["test_dataset"], "test_dataset")
+    evaluation = _evaluation_record(initial, final, test, selection)
+    evaluation["checks"] = _job_checks(bundle, initial_state, best)
+    result.update(final_state=final_state, best_state=best, score_val=score,
+                  score_val_final=final["score"], score_test=test["score"] if test else None,
+                  feedback=final.get("feedback"), evaluation=evaluation)
+    return result
+
+
 def _subprocess_job_target(
     task_id: str,
     tasks_root: str,
@@ -1250,7 +1336,7 @@ def _subprocess_job_target(
     # Re-apply LLM config in the spawned subprocess (spawn context does not
     # inherit in-memory dspy.settings state from the parent process).
     if llm_cfg:
-        _apply_llm_config(llm_cfg)
+        _apply_llm_config(llm_cfg, mode=mode)
 
     payload: Dict[str, Any] = {
         "status": "failed",
@@ -1282,14 +1368,6 @@ def _subprocess_job_target(
     with open(stdout_log, "a", encoding="utf-8", errors="ignore") as logf, redirect_stdout(logf), redirect_stderr(logf):
         try:
             trainer_spec = _trainer_config_from_dict(trainer_dict)
-            # Auto-inject framework from the trainer class so the config YAML
-            # doesn't need a `framework:` key.  Any external trainer (DSPy,
-            # TextGrad, …) just declares FRAMEWORK = "dspy" / "textgrad" / …
-            algo_cls = _resolve_algorithm(trainer_spec.id)
-            trainer_framework = getattr(algo_cls, "FRAMEWORK", None)
-            if trainer_framework and "framework" not in eval_kwargs:
-                eval_kwargs = dict(eval_kwargs)
-                eval_kwargs["framework"] = trainer_framework
             bundle = load_task_bundle(task_id, tasks_root, eval_kwargs=eval_kwargs)
             # Provide job-scoped paths to context-aware guides.
             job_dir = Path(stdout_log).parent
@@ -1343,59 +1421,7 @@ def _subprocess_job_target(
                 payload["status"] = "failed"
                 payload["feedback"] = "no_trainable_parameters"
             else:
-                payload["initial_state"] = _snapshot_model_state(bundle["param"])
-                initial = _evaluate_bundle(bundle)
-                payload["score_val_initial"] = initial.get("score")
-
-                train_result = _train_bundle(bundle, trainer_spec, params, mode)
-                payload["status"] = train_result.get("status", "ok")
-                payload["resolved_optimizer"] = train_result.get("resolved_optimizer", payload["resolved_optimizer"])
-                payload["resolved_guide"] = train_result.get("resolved_guide", payload["resolved_guide"])
-                payload["resolved_logger"] = train_result.get("resolved_logger", payload["resolved_logger"])
-                payload["resolved_guide_kwargs"] = (
-                    train_result.get("resolved_guide_kwargs") or payload["resolved_guide_kwargs"]
-                )
-                payload["resolved_logger_kwargs"] = (
-                    train_result.get("resolved_logger_kwargs") or payload["resolved_logger_kwargs"]
-                )
-                payload["resolved_optimizer_kwargs"] = (
-                    train_result.get("resolved_optimizer_kwargs")
-                    or train_result.get("optimizer_kwargs")
-                    or payload["resolved_optimizer_kwargs"]
-                )
-                payload["resolved_trainer_kwargs"] = (
-                    train_result.get("resolved_trainer_kwargs")
-                    or train_result.get("trainer_kwargs")
-                    or payload["resolved_trainer_kwargs"]
-                )
-                if payload["status"] == "failed":
-                    trace = train_result.get("traceback")
-                    suffix = f"\n{trace}" if trace else ""
-                    payload["feedback"] = f"training_error: {train_result.get('error', 'unknown')}{suffix}"
-
-                if train_result.get("status") == "failed" and bundle.get("strict_evaluation"):
-                    raise RuntimeError(f"training_error: {train_result.get('error')}")
-                final = _evaluate_bundle(bundle)
-                payload["score_val_final"] = final.get("score")
-                if payload["status"] != "failed":
-                    payload["feedback"] = final.get("feedback") or payload["feedback"]
-
-                payload["final_state"] = _snapshot_model_state(bundle["param"])
-                payload["best_state"], payload["score_val"], selection = _choose_best(
-                    bundle, initial, final, payload["initial_state"], payload["final_state"],
-                )
-
-                test_ds = bundle.get("test_dataset")
-                test_eval = None
-                if isinstance(test_ds, dict) and test_ds.get("inputs"):
-                    # Evaluate on test using the best-val candidate state.
-                    _apply_model_state(bundle["param"], payload["best_state"])
-                    test_eval = _score_dataset(bundle, test_ds, "test_dataset")
-                    payload["score_test"] = test_eval.get("score")
-                payload["evaluation"] = _evaluation_record(initial, final, test_eval, selection)
-                payload["evaluation"]["checks"] = _job_checks(bundle, payload["initial_state"], payload["best_state"])
-
-                payload.update(_extract_token_usage(payload["resolved_optimizer_kwargs"]))
+                payload.update(_train_and_evaluate(bundle, trainer_spec, params, mode))
 
         except NotImplementedError as exc:
             payload["status"] = "skipped"
@@ -1459,11 +1485,49 @@ def _build_files_index(run_artifacts: RunArtifacts, manifest_jobs: List[Dict[str
 # BenchRunner
 # ---------------------------------------------------------------------------
 
+def effective_task(task: TaskConfig, trainer_id: str) -> TaskConfig:
+    """Apply the trainer framework consistently in validation and execution."""
+    framework = getattr(_resolve_algorithm(trainer_id), "FRAMEWORK", None)
+    if framework and "framework" not in task.eval_kwargs:
+        return replace(task, eval_kwargs={**task.eval_kwargs, "framework": framework})
+    return task
+
+
+def _digest(path: Path) -> str:
+    """Fingerprint a local input or completed output without loading it into memory."""
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _read_record(path: Path) -> Dict[str, Any]:
+    """A missing or partial write cannot certify a completed attempt."""
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return record if isinstance(record, dict) else {}
+
+
+def _result_files(job_dir: Path) -> List[Path]:
+    """List mandatory outputs of a completed benchmark job."""
+    return [job_dir / "results.json", job_dir / "artifacts/evaluation.json",
+            *(job_dir / "artifacts" / f"{stage}_state.{fmt}"
+              for stage in ("initial", "best", "final") for fmt in ("json", "yaml"))]
+
+
+def _output_digest(job_dir: Path) -> str:
+    """Bind the completion marker to one coherent set of files."""
+    return _stable_hash({p.name: _digest(p) for p in _result_files(job_dir)}, 64)
+
+
 class BenchRunner:
     def __init__(
         self,
         config: RunConfig,
-        tasks_root: str | Path = "benchmarks/LLM4AD/benchmark_tasks",
+        tasks_root: str | Path = DEFAULT_TASKS_ROOT,
         job_timeout: Optional[float] = None,
     ):
         self.config = config
@@ -1475,6 +1539,9 @@ class BenchRunner:
         self._bundle_cache: Dict[str, Dict[str, Any]] = {}
         self._bundle_claim_lock = threading.Lock()
         self._csv_lock = threading.Lock()
+        self._identities: Dict[str, str] = {}
+        self._reusable: Dict[str, Tuple[Dict[str, Any], Dict[str, Any]]] = {}
+        self._excluded: Dict[str, str] = {}
 
     def _bundle_cache_key(self, task: TaskConfig) -> str:
         eval_sig = json.dumps(task.eval_kwargs or {}, sort_keys=True)
@@ -1526,93 +1593,62 @@ class BenchRunner:
     # Resume: check existing job status and decide whether to skip
     # ------------------------------------------------------------------
 
-    def _check_existing_status(self, job: JobSpec) -> Optional[str]:
-        """Return the existing status of a previously-run job, or None.
-
-        Checks job_meta.json first (canonical), falls back to results.json.
-        """
-        if self.artifacts is None:
-            return None
-        job_dir = self.artifacts.jobs_dir / job.job_id
-
-        # Primary: job_meta.json (client requirement)
-        meta_path = job_dir / "job_meta.json"
-        if meta_path.exists():
-            try:
-                meta = json.loads(meta_path.read_text(encoding="utf-8"))
-                return meta.get("status")
-            except Exception:
-                pass
-
-        # Fallback: results.json
-        results_path = job_dir / "results.json"
-        if results_path.exists():
-            try:
-                existing = json.loads(results_path.read_text(encoding="utf-8"))
-                return existing.get("status")
-            except Exception:
-                pass
-
-        return None
-
-    def _should_skip_job(self, job: JobSpec, resume_mode: str) -> bool:
-        """Decide whether to skip a job based on resume mode.
-
-        Resume modes:
-          - "none"   : never skip, run everything fresh
-          - "auto"   : skip OK/reused/skipped jobs, re-run failed, run new
-          - "failed" : re-run ONLY failed jobs, skip OK, skip never-run
-        """
-        if resume_mode == "none":
-            return False
-
-        existing_status = self._check_existing_status(job)
-
-        if resume_mode == "auto":
-            # Skip if previously succeeded; re-run if failed or never ran
-            if existing_status in ("ok", "reused", "skipped"):
-                return True
-            return False
-
-        if resume_mode == "failed":
-            # Only re-run jobs that previously failed
-            if existing_status == "failed":
-                return False  # don't skip — re-run it
-            # Skip everything else (OK jobs AND never-run jobs)
-            return True
-
-        return False
-
-    def _load_existing_results(self, job: JobSpec) -> Optional[Tuple[Dict[str, Any], Dict[str, Any]]]:
-        """Load existing results for a skipped/reused job."""
-        if self.artifacts is None:
-            return None
-        results_path = self.artifacts.jobs_dir / job.job_id / "results.json"
-        if not results_path.exists():
-            return None
-        try:
-            existing = json.loads(results_path.read_text(encoding="utf-8"))
-            manifest_job = {
-                "job_id": job.job_id,
-                "task_id": existing.get("task_id", job.task_id),
-                "suite": existing.get("suite", job.suite),
-                "trainer_id": existing.get("trainer_id", job.trainer_id),
-                "seed": existing.get("seed", job.seed),
-                "raw_params": dict(job.params),
-                "resolved_optimizer": existing.get("resolved_optimizer"),
-                "resolved_guide": existing.get("resolved_guide"),
-                "resolved_logger": existing.get("resolved_logger"),
-                "resolved_trainer_kwargs": existing.get("resolved_trainer_kwargs", {}),
-                "resolved_optimizer_kwargs": existing.get("resolved_optimizer_kwargs", {}),
-                "resolved_guide_kwargs": existing.get("resolved_guide_kwargs", {}),
-                "resolved_logger_kwargs": existing.get("resolved_logger_kwargs", {}),
-                "eval_kwargs": existing.get("eval_kwargs", {}),
-                "status": "reused",
-                "feedback": existing.get("feedback", ""),
-            }
-            return existing, manifest_job
-        except Exception:
-            return None
+    def _prepare_resume(self, jobs: List[JobSpec], mode: str) -> None:
+        """Check job identity and completion before replacing run-level provenance."""
+        assert self.artifacts is not None
+        self._reusable.clear()
+        self._excluded.clear()
+        llm = self.config.llm
+        inputs: Dict[Path, str] = {}
+        context = {
+            "version": 1, "mode": self.config.mode, "llm": llm, "git": _git_info().get("commit"),
+            "source": _stable_hash({str(p.relative_to(Path(__file__).parent)): _digest(p)
+                                    for p in Path(__file__).parent.rglob("*.py")}, 64),
+            "tasks_root": str(self.tasks_root.resolve()),
+            "model": llm.get("model") or os.getenv("TRACE_LITELLM_MODEL", ""),
+            "base": llm.get("base_url") or llm.get("api_base") or _current_llm_meta()["llm_base_url"],
+        }
+        for job in jobs:
+            files = {}
+            feedback = job.params.get("human_feedback") or {}
+            paths = [job.task.eval_kwargs.get(k) for k in ("input_csv", "promptfoo_config")]
+            if isinstance(feedback, dict):
+                paths.append(feedback.get("replay"))
+            if job.suite == "hf":
+                paths.extend((Path(__file__).resolve().parents[1] / "benchmarks/hf_qa").glob("*.py"))
+            if job.suite == "llm4ad":
+                paths.append(self.tasks_root / job.task_id.split(":")[-1] / "__init__.py")
+            for item in paths:
+                if isinstance(item, (str, Path)) and item:
+                    path = Path(item).resolve()
+                    if path not in inputs:
+                        inputs[path] = _digest(path) if path.is_file() else "missing"
+                    files[str(path)] = inputs[path]
+            identity = _stable_hash({**context, "job": job.job_id, "files": files,
+                                     "trainer": _trainer_resolution(job.trainer_id)["resolved"]}, 64)
+            self._identities[job.job_id] = identity
+            if mode == "none":
+                continue
+            folder = self.artifacts.jobs_dir / job.job_id
+            if folder.is_symlink():
+                raise ValueError("Invalid job artifact path")
+            meta = _read_record(folder / "job_meta.json")
+            if meta.get("identity") not in (None, identity):
+                raise ValueError(f"incompatible job identity for {job.job_id}. Use a new run ID or --force.")
+            row = _read_record(folder / "results.json")
+            status = meta.get("status", row.get("status"))
+            if status == "ok" and meta.get("identity") == identity and row.get("status") == "ok":
+                try:
+                    valid = (row.get("job_id") == meta.get("job_id") == job.job_id
+                             and _num(row.get("score_val")) is not None
+                             and meta.get("output_digest") == _output_digest(folder))
+                except OSError:
+                    valid = False
+                if valid:
+                    self._reusable[job.job_id] = row, {**meta, "status": "reused"}
+                    continue
+            if mode == "failed" and status not in ("failed", "timeout"):
+                self._excluded[job.job_id] = "incomplete_result" if status == "ok" else "not_previously_failed"
 
     # ------------------------------------------------------------------
     # Main run loop (supports parallel via max_workers)
@@ -1627,36 +1663,39 @@ class BenchRunner:
                 and os.getenv("OPENAI_API_KEY")
                 and os.getenv("OPENAI_API_KEY") != os.getenv(llm.get("api_key_env") or "OPENROUTER_API_KEY")):
             raise ValueError("Unset OPENAI_API_KEY in the OpenRouter process to avoid mixing credentials.")
+        if self.job_timeout is not None:
+            self.config.job_timeout = self.job_timeout
+        jobs = expand_matrix(self.config)
         snapshot = self.config.snapshot()
-        run_id = self.config.run_id or compute_run_id({k: v for k, v in snapshot.items() if k != "run_id"})
+        reject_inline_credentials(snapshot)
+        config_hash = _stable_hash({k: v for k, v in snapshot.items() if k != "run_id"}, 64)
+        run_id = self.config.run_id if self.config.run_id is not None else compute_run_id(snapshot)
+        self.artifacts = init_run_dir(self.config.runs_dir, run_id, exclusive=self.config.run_id is None)
+        run_id = self.artifacts.run_dir.name
+        self._prepare_resume(jobs, "none" if force else self.config.resume)
         self.config.run_id = run_id
         snapshot = self.config.snapshot()
-
-        self.artifacts = init_run_dir(self.config.runs_dir, run_id)
-        _apply_llm_config(self.config.llm)
+        write_csv(self.artifacts.results_csv, RESULT_COLUMNS,
+                  [build_results_csv_row(row) for row, _ in self._reusable.values()])
+        _apply_llm_config(self.config.llm, mode=self.config.mode)
         write_config_snapshot(self.artifacts.config_snapshot, snapshot)
         write_env_json(self.artifacts.env_json)
         write_git_json(self.artifacts.git_json)
 
-        # Optional MLflow mirroring (filesystem remains canonical).
+        mlflow_ctx = log_run_start(self.artifacts.run_dir, snapshot)
         try:
-            env_payload = json.loads(self.artifacts.env_json.read_text(encoding="utf-8"))
-        except Exception:
-            env_payload = {}
-        try:
-            git_payload = json.loads(self.artifacts.git_json.read_text(encoding="utf-8"))
-        except Exception:
-            git_payload = {}
-        mlflow_ctx = log_run_start(self.artifacts.run_dir, snapshot, env_payload, git_payload)
+            return self._execute_jobs(jobs, run_id, config_hash, mlflow_ctx)
+        except BaseException:
+            log_run_end(mlflow_ctx, None)
+            raise
 
-        jobs = expand_matrix(self.config)
-        max_workers = max(1, self.config.max_workers)
-
-        # Resolve effective resume mode: --force overrides config
-        resume_mode = "none" if force else self.config.resume
-
-        # Resolve effective timeout: explicit > config > None
-        effective_timeout = self.job_timeout if self.job_timeout is not None else self.config.job_timeout
+    def _execute_jobs(
+        self, jobs: list[JobSpec], run_id: str, config_hash: str, mlflow_ctx: MLflowRunContext | None,
+    ) -> RunSummary:
+        """Execute the prepared matrix and finalize the canonical run artifacts."""
+        assert self.artifacts is not None
+        max_workers = self.config.max_workers
+        effective_timeout = self.config.job_timeout
 
         results: List[Dict[str, Any]] = []
         manifest_jobs: List[Dict[str, Any]] = []
@@ -1667,29 +1706,16 @@ class BenchRunner:
             for job in jobs:
                 if self.config.fail_fast and failed_flag.is_set():
                     break
-                # Resume check
-                if self._should_skip_job(job, resume_mode):
-                    existing = self._load_existing_results(job)
-                    if existing is not None:
-                        row, manifest_job = existing
-                        results.append(row)
-                        manifest_jobs.append(manifest_job)
-                        logger.info("Reused existing job %s (%s)", job.job_id, job.task_id)
-                    else:
-                        logger.info("Skipping job %s (%s) -- no existing results, resume=%s", job.job_id, job.task_id, resume_mode)
+                if job.job_id in self._excluded:
                     continue
-
-                row, manifest_job = self._run_job(job, timeout=effective_timeout)
+                if job.job_id in self._reusable:
+                    row, manifest_job = self._reusable[job.job_id]
+                else:
+                    row, manifest_job = self._run_job(job, timeout=effective_timeout)
                 results.append(row)
                 manifest_jobs.append(manifest_job)
-                # Mirror to MLflow if enabled.
-                try:
-                    job_meta_path = self.artifacts.jobs_dir / job.job_id / "job_meta.json"
-                    job_meta_payload = json.loads(job_meta_path.read_text(encoding="utf-8")) if job_meta_path.exists() else {}
-                except Exception:
-                    job_meta_payload = {}
-                log_job_result(mlflow_ctx, job_meta_payload, row)
-                if row.get("status") == "failed":
+                log_job_result(mlflow_ctx, manifest_job, row)
+                if row.get("status") not in {"ok", "skipped"}:
                     failed_flag.set()
         else:
             # Parallel path using ThreadPoolExecutor.
@@ -1703,18 +1729,13 @@ class BenchRunner:
                 if self.config.fail_fast and failed_flag.is_set():
                     return None
 
-                # Resume check
-                if self._should_skip_job(j, resume_mode):
-                    existing = self._load_existing_results(j)
-                    if existing is not None:
-                        logger.info("Reused existing job %s (%s)", j.job_id, j.task_id)
-                        return existing
-                    logger.info("Skipping job %s (%s) -- no existing results, resume=%s",
-                                j.job_id, j.task_id, resume_mode)
+                if j.job_id in self._excluded:
                     return None
+                if j.job_id in self._reusable:
+                    return self._reusable[j.job_id]
 
                 row, manifest_job = self._run_job(j, timeout=effective_timeout)
-                if row.get("status") == "failed":
+                if row.get("status") not in {"ok", "skipped"}:
                     failed_flag.set()
                 return row, manifest_job
 
@@ -1733,25 +1754,14 @@ class BenchRunner:
                         with results_lock:
                             results.append(row)
                             manifest_jobs.append(manifest_job)
-                        # Mirror to MLflow if enabled.
-                        try:
-                            job_meta_path = self.artifacts.jobs_dir / row.get("job_id", "") / "job_meta.json"
-                            job_meta_payload = json.loads(job_meta_path.read_text(encoding="utf-8")) if job_meta_path.exists() else {}
-                        except Exception:
-                            job_meta_payload = {}
-                        log_job_result(mlflow_ctx, job_meta_payload, row)
+                        log_job_result(mlflow_ctx, manifest_job, row)
 
         # Fill unexecuted jobs (fail_fast stopped, or other reasons)
         recorded_job_ids = {entry["job_id"] for entry in manifest_jobs}
         for job in jobs:
             if job.job_id in recorded_job_ids:
                 continue
-            status_hint, bundle, skip_reason = self._get_bundle(job.task)
-            runtime = (
-                _resolve_runtime_from_bundle(bundle, job.trainer, job.params)
-                if bundle is not None
-                else _resolve_runtime_without_bundle(job)
-            )
+            runtime = _resolve_runtime_without_bundle(job)
             manifest_jobs.append(
                 {
                     "job_id": job.job_id,
@@ -1769,12 +1779,15 @@ class BenchRunner:
                     "resolved_logger_kwargs": runtime.get("resolved_logger_kwargs", {}),
                     "eval_kwargs": dict(job.task.eval_kwargs or {}),
                     "status": "not_executed",
-                    "status_hint": status_hint,
-                    "skip_reason": skip_reason or "fail_fast_stopped",
+                    "skip_reason": self._excluded.get(job.job_id, "fail_fast_stopped"),
                 }
             )
 
+        order = {job.job_id: i for i, job in enumerate(jobs)}
+        results.sort(key=lambda r: order[r["job_id"]])
+        manifest_jobs.sort(key=lambda r: order[r["job_id"]])
         manifest = {
+            "config_hash": config_hash,
             "run_id": run_id,
             "generated_at": datetime.utcnow().isoformat() + "Z",
             "jobs": manifest_jobs,
@@ -1788,28 +1801,9 @@ class BenchRunner:
         summary_payload["token_scope"] = _token_scope_note()
         write_summary(self.artifacts.summary_json, summary_payload)
 
-        leaderboard_rows = build_leaderboard_rows(results)
-        if leaderboard_rows:
-            with self.artifacts.leaderboard_csv.open("w", encoding="utf-8", newline="") as f:
-                writer = csv.DictWriter(
-                    f,
-                    fieldnames=["rank", "task_id", "suite", "job_id", "trainer_id", "resolved_optimizer", "score_val", "score_test", "time_seconds"],
-                )
-                writer.writeheader()
-                writer.writerows(leaderboard_rows)
-
-        jobs_by_id = {j.job_id: j for j in jobs}
-
-        def _variant(row: Dict[str, Any]) -> str:
-            job = jobs_by_id.get(row.get("job_id"))
-            return variant_label(job.params, job.task.eval_kwargs) if job else ""
-
-        aggregate_rows = aggregate_results([{**row, "variant": _variant(row)} for row in results])
-        if aggregate_rows:
-            with (self.artifacts.run_dir / "aggregate.csv").open("w", encoding="utf-8", newline="") as f:
-                writer = csv.DictWriter(f, fieldnames=AGGREGATE_COLUMNS)
-                writer.writeheader()
-                writer.writerows(aggregate_rows)
+        write_csv(self.artifacts.results_csv, RESULT_COLUMNS, [build_results_csv_row(r) for r in results])
+        write_csv(self.artifacts.leaderboard_csv, LEADERBOARD_COLUMNS, build_leaderboard_rows(results))
+        write_csv(self.artifacts.run_dir / "aggregate.csv", AGGREGATE_COLUMNS, aggregate_results(results))
 
         write_files_index(self.artifacts.files_index_json, _build_files_index(self.artifacts, manifest_jobs))
 
@@ -1841,33 +1835,31 @@ class BenchRunner:
         # mutating shared TrainerConfig across jobs).
         job = self._inject_tb_logdir(job, job_artifacts)
 
-        # Auto-inject framework from the trainer class so the config YAML
-        # doesn't need a `framework:` key.  Any external trainer (DSPy,
-        # TextGrad, …) just declares FRAMEWORK = "dspy" / "textgrad" / …
-        from dataclasses import replace as _dc_replace
-        algo_cls = _resolve_algorithm(job.trainer.id)
-        trainer_framework = getattr(algo_cls, "FRAMEWORK", None)
-        if trainer_framework and "framework" not in (job.task.eval_kwargs or {}):
-            updated_eval_kwargs = dict(job.task.eval_kwargs or {})
-            updated_eval_kwargs["framework"] = trainer_framework
-            updated_task = _dc_replace(job.task, eval_kwargs=updated_eval_kwargs)
-            job = _dc_replace(job, task=updated_task)
-
-        if timeout and timeout > 0:
-            # ---- Subprocess path: hard-kill timeout ----
-            payload = self._run_job_subprocess(job, timeout, str(job_artifacts.stdout_log))
-        else:
-            # ---- In-process path: no timeout overhead ----
-            with job_artifacts.stdout_log.open("a", encoding="utf-8", errors="ignore") as _logf, redirect_stdout(_logf), redirect_stderr(_logf):
-                started = time.monotonic()
-                try:
+        framework = job.task.eval_kwargs.get("framework")
+        job = replace(job, task=effective_task(job.task, job.trainer_id))
+        resolution = _trainer_resolution(job.trainer_id)
+        # Keep previous attempts for diagnosis without exposing stale state as current.
+        if job_artifacts.job_meta.exists() or job_artifacts.results_json.exists() or any(job_artifacts.artifacts_dir.iterdir()):
+            archive = job_artifacts.job_dir / f"attempt-{uuid.uuid4().hex}"
+            archive.mkdir()
+            for previous in (job_artifacts.job_meta, job_artifacts.results_json, job_artifacts.artifacts_dir,
+                             job_artifacts.stdout_log, job_artifacts.tb_dir):
+                if previous.exists():
+                    previous.rename(archive / previous.name)
+            job_artifacts = init_job_dir(self.artifacts, job.job_id)
+        started = time.monotonic()
+        try:
+            if resolution.get("compat_fallback") and job.params.get("allow_trainer_fallback") is not True:
+                job_artifacts.stdout_log.touch()
+                raise ValueError(f"{job.trainer_id} unavailable. Set allow_trainer_fallback to use {resolution['resolved']}.")
+            if timeout and timeout > 0:
+                payload = self._run_job_subprocess(job, timeout, str(job_artifacts.stdout_log))
+            else:
+                with job_artifacts.stdout_log.open("a", encoding="utf-8") as log, redirect_stdout(log), redirect_stderr(log):
                     payload = self._run_job_inprocess(job, job_artifacts)
-                except Exception as exc:
-                    if job.suite != "dea":
-                        raise
-                    traceback.print_exc()
-                    payload = {**_resolve_runtime_without_bundle(job), "status": "failed",
-                               "feedback": str(exc), "elapsed": time.monotonic() - started}
+        except Exception as exc:
+            payload = {**_resolve_runtime_without_bundle(job), "status": "failed",
+                       "feedback": f"{type(exc).__name__}: {exc}", "elapsed": time.monotonic() - started}
 
         status = payload.get("status", "failed")
         feedback = payload.get("feedback")
@@ -1885,7 +1877,7 @@ class BenchRunner:
         resolved_logger_kwargs = payload.get("resolved_logger_kwargs", {})
 
         tb_rel = str(Path("jobs") / job.job_id / "tb")
-        llm_meta = _current_llm_meta()
+        llm_meta = _current_llm_meta(self.config.llm)
         state_paths = _state_rel_paths(job.job_id)
         prompt_tokens = payload.get("prompt_tokens")
         completion_tokens = payload.get("completion_tokens")
@@ -1925,7 +1917,19 @@ class BenchRunner:
             state_history_path=state_paths["state_history_path"],
             tb_logdir=tb_rel,
         )
+        settings = {k: v for k, v in job.resolved_kwargs.items()
+                    if k not in ("eval_kwargs", "trainer_kwargs", "job_settings") and v}
+        if framework:
+            settings["framework"] = framework
+        if payload.get("evaluator"):
+            settings["evaluator"] = payload["evaluator"]
+        variant = variant_label({**job.params, **settings}, job.task.eval_kwargs)
+        row.update(variant=variant, resolved_trainer=resolution["resolved"],
+                   evaluation_split=payload.get("evaluation_split"))
         job_meta = {
+            "identity": self._identities.get(job.job_id),
+            "trainer_resolution": resolution,
+            "variant": variant,
             "job_id": job.job_id,
             "task_id": job.task_id,
             "suite": job.suite,
@@ -1959,10 +1963,6 @@ class BenchRunner:
         }
         if payload.get("trainable_selection"):
             job_meta["trainable_selection"] = payload["trainable_selection"]
-        try:
-            job_meta["trainer_resolution"] = _trainer_resolution(job.trainer_id)
-        except Exception as exc:
-            job_meta["trainer_resolution"] = {"requested": job.trainer_id, "error": str(exc)}
         evaluation = payload.get("evaluation")
         if isinstance(evaluation, dict):
             write_json(job_artifacts.artifacts_dir / "evaluation.json", evaluation)
@@ -1980,7 +1980,6 @@ class BenchRunner:
             job_meta.setdefault("warnings", []).append(
                 {"check": "trainer_fallback", **job_meta["trainer_resolution"]}
             )
-        write_job_meta(job_artifacts.job_meta, job_meta)
         initial_state = payload.get("initial_state") or {}
         final_state = payload.get("final_state") or {}
         best_state = payload.get("best_state") or {}
@@ -2000,30 +1999,10 @@ class BenchRunner:
             append_results_csv(self.artifacts.results_csv, RESULT_COLUMNS, build_results_csv_row(row))
         append_event(job_artifacts.events_jsonl, row)
         write_job_results(job_artifacts.results_json, row)
-        manifest_job = {
-            "job_id": job.job_id,
-            "task_id": job.task_id,
-            "suite": job.suite,
-            "trainer_id": job.trainer_id,
-            "seed": job.seed,
-            "raw_params": dict(job.params),
-            "resolved_optimizer": resolved_optimizer,
-            "resolved_guide": resolved_guide,
-            "resolved_logger": resolved_logger,
-            "resolved_trainer_kwargs": resolved_trainer_kwargs,
-            "resolved_optimizer_kwargs": resolved_optimizer_kwargs,
-            "resolved_guide_kwargs": resolved_guide_kwargs,
-            "resolved_logger_kwargs": resolved_logger_kwargs,
-            "eval_kwargs": dict(job.task.eval_kwargs or {}),
-            "status": status,
-            "feedback": feedback or "",
-            "llm": llm_meta,
-            "token_scope": _token_scope_note(),
-            "prompt_tokens": prompt_tokens,
-            "completion_tokens": completion_tokens,
-            "total_tokens": total_tokens,
-            "state_files": state_paths,
-        }
+        if status == "ok":
+            job_meta["output_digest"] = _output_digest(job_artifacts.job_dir)
+        write_job_meta(job_artifacts.job_meta, job_meta)
+        manifest_job = job_meta
         return row, manifest_job
 
     # ------------------------------------------------------------------
@@ -2044,29 +2023,9 @@ class BenchRunner:
             status = status_hint
             feedback = bundle_error
 
-        score_val_initial = None
-        score_val_final = None
-        score_val = None
-        score_test = None
-        initial_state: Dict[str, Any] = {}
-        final_state: Dict[str, Any] = {}
-        best_state: Dict[str, Any] = {}
-        prompt_tokens = 0
-        completion_tokens = 0
-        total_tokens = 0
-        runtime = _resolve_runtime_without_bundle(job)
-        resolved_optimizer = runtime["resolved_optimizer"]
-        resolved_guide = runtime["resolved_guide"]
-        resolved_logger = runtime["resolved_logger"]
-        resolved_trainer_kwargs: Dict[str, Any] = runtime["resolved_trainer_kwargs"]
-        resolved_optimizer_kwargs: Dict[str, Any] = runtime["resolved_optimizer_kwargs"]
-        resolved_guide_kwargs = runtime["resolved_guide_kwargs"]
-        resolved_logger_kwargs = runtime["resolved_logger_kwargs"]
-        evaluation: Optional[Dict[str, Any]] = None
         trainable_selection: Dict[str, Any] = {}
 
         if bundle is not None and status == "ok":
-            runtime = _resolve_runtime_from_bundle(bundle, job.trainer, job.params)
             # Allow guides to write job-scoped artifacts (e.g., external benchmarks).
             guide_obj = bundle.get("guide")
             if guide_obj is not None and hasattr(guide_obj, "set_trace_bench_context"):
@@ -2085,13 +2044,6 @@ class BenchRunner:
                 except Exception:
                     pass
 
-            resolved_optimizer = runtime["resolved_optimizer"]
-            resolved_guide = runtime["resolved_guide"]
-            resolved_logger = runtime["resolved_logger"]
-            resolved_trainer_kwargs = runtime["resolved_trainer_kwargs"]
-            resolved_optimizer_kwargs = runtime["resolved_optimizer_kwargs"]
-            resolved_guide_kwargs = runtime["resolved_guide_kwargs"]
-            resolved_logger_kwargs = runtime["resolved_logger_kwargs"]
             try:
                 trainable_selection = _apply_trainable_selection(bundle, job.params)
                 selection_error = None
@@ -2113,82 +2065,12 @@ class BenchRunner:
             else:
                 assert self.artifacts is not None
                 _stub_bundle(bundle, self.config.mode)
-                initial_state = _snapshot_model_state(bundle["param"])
-                initial = _evaluate_bundle(bundle)
-                score_val_initial = initial.get("score")
-                train_result = _train_bundle(
-                    bundle, job.trainer, job.params, self.config.mode,
-                )
-                status = train_result.get("status", "ok")
-                resolved_optimizer = train_result.get("resolved_optimizer", resolved_optimizer)
-                resolved_guide = train_result.get("resolved_guide", resolved_guide)
-                resolved_logger = train_result.get("resolved_logger", resolved_logger)
-                resolved_optimizer_kwargs = (
-                    train_result.get("resolved_optimizer_kwargs")
-                    or train_result.get("optimizer_kwargs")
-                    or resolved_optimizer_kwargs
-                )
-                resolved_trainer_kwargs = (
-                    train_result.get("resolved_trainer_kwargs")
-                    or train_result.get("trainer_kwargs")
-                    or resolved_trainer_kwargs
-                )
-                resolved_guide_kwargs = train_result.get("resolved_guide_kwargs") or resolved_guide_kwargs
-                resolved_logger_kwargs = train_result.get("resolved_logger_kwargs") or resolved_logger_kwargs
-                if status == "failed":
-                    trace = train_result.get("traceback")
-                    suffix = f"\n{trace}" if trace else ""
-                    feedback = f"training_error: {train_result.get('error', 'unknown')}{suffix}"
-                if train_result.get("status") == "failed" and bundle.get("strict_evaluation"):
-                    raise RuntimeError(f"training_error: {train_result.get('error')}")
-                final = _evaluate_bundle(bundle)
-                score_val_final = final.get("score")
-                if status != "failed":
-                    feedback = final.get("feedback") or feedback
-
-                final_state = _snapshot_model_state(bundle["param"])
-                best_state, score_val, selection = _choose_best(
-                    bundle, initial, final, initial_state, final_state,
-                )
-
-                test_ds = bundle.get("test_dataset")
-                test_eval = None
-                if isinstance(test_ds, dict) and test_ds.get("inputs"):
-                    # Evaluate on test using the best-val candidate state.
-                    _apply_model_state(bundle["param"], best_state)
-                    test_eval = _score_dataset(bundle, test_ds, "test_dataset")
-                    score_test = test_eval.get("score")
-                evaluation = _evaluation_record(initial, final, test_eval, selection)
-                evaluation["checks"] = _job_checks(bundle, initial_state, best_state)
-
-                usage = _extract_token_usage(resolved_optimizer_kwargs)
-                prompt_tokens = usage["prompt_tokens"]
-                completion_tokens = usage["completion_tokens"]
-                total_tokens = usage["total_tokens"]
+                result = _train_and_evaluate(bundle, job.trainer, job.params, self.config.mode)
+                return {**result, "trainable_selection": trainable_selection, "elapsed": time.time() - start_time}
 
         return {
-            "status": status,
-            "score_val_initial": score_val_initial,
-            "score_val_final": score_val_final,
-            "score_val": score_val,
-            "score_test": score_test,
-            "feedback": feedback,
-            "elapsed": time.time() - start_time,
-            "resolved_optimizer": resolved_optimizer,
-            "resolved_guide": resolved_guide,
-            "resolved_logger": resolved_logger,
-            "resolved_trainer_kwargs": resolved_trainer_kwargs,
-            "resolved_optimizer_kwargs": resolved_optimizer_kwargs,
-            "resolved_guide_kwargs": resolved_guide_kwargs,
-            "resolved_logger_kwargs": resolved_logger_kwargs,
-            "initial_state": initial_state,
-            "final_state": final_state,
-            "best_state": best_state,
-            "prompt_tokens": prompt_tokens,
-            "completion_tokens": completion_tokens,
-            "total_tokens": total_tokens,
-            "evaluation": evaluation,
-            "trainable_selection": trainable_selection,
+            **_resolve_runtime_without_bundle(job), "status": status, "feedback": feedback,
+            "trainable_selection": trainable_selection, "elapsed": time.time() - start_time,
         }
 
     # ------------------------------------------------------------------
@@ -2201,136 +2083,45 @@ class BenchRunner:
         The subprocess reloads the bundle from scratch (opto objects are
         not pickle-able) and runs the full job: load -> eval -> train -> eval.
         """
-        start_time = time.time()
-        fd, result_file = tempfile.mkstemp(suffix=".json", prefix="tb_job_")
-        os.close(fd)
-        result_tmp = f"{result_file}.tmp"
-
-        status_hint, bundle, bundle_error = self._get_bundle(job.task)
-        fallback_runtime = (
-            _resolve_runtime_from_bundle(bundle, job.trainer, job.params)
-            if bundle is not None
-            else _resolve_runtime_without_bundle(job)
-        )
-
-        trainer_dict = _trainer_config_to_dict(job.trainer)
-        ctx = multiprocessing.get_context("spawn")
-        proc = ctx.Process(
-            target=_subprocess_job_target,
-            args=(
-                job.task_id,
-                str(self.tasks_root),
-                trainer_dict,
-                dict(job.params),
-                self.config.mode,
-                dict(job.task.eval_kwargs or {}),
-                result_file,
-                stdout_log,
-                dict(self.config.llm) if self.config.llm else None,
-            ),
-        )
-        proc.start()
-        proc.join(timeout=timeout)
-
-        if proc.is_alive():
-            # Hard kill: terminate first, then kill if stubborn
-            proc.terminate()
-            proc.join(timeout=5)
+        start = time.monotonic()
+        # Task loading belongs exclusively to the timed child. A failed worker
+        # can only report settings available from the job specification.
+        fallback = {
+            **_resolve_runtime_without_bundle(job), "status": "failed",
+            "score_val_initial": None, "score_val_final": None, "score_val": None, "score_test": None,
+            "initial_state": {}, "final_state": {}, "best_state": {},
+            "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0,
+        }
+        with tempfile.TemporaryDirectory(prefix="tb_job_") as folder:
+            result = Path(folder) / "result.json"
+            proc = multiprocessing.get_context("spawn").Process(
+                target=_subprocess_job_target,
+                args=(
+                    job.task_id, str(self.tasks_root), _trainer_config_to_dict(job.trainer),
+                    dict(job.params), self.config.mode, dict(job.task.eval_kwargs or {}),
+                    str(result), stdout_log, dict(self.config.llm) if self.config.llm else None,
+                ),
+            )
+            proc.start()
+            proc.join(timeout=max(0.0, timeout - (time.monotonic() - start)))
             if proc.is_alive():
-                proc.kill()
-                proc.join()
-            payload = {
-                "status": "failed",
-                "score_val_initial": None,
-                "score_val_final": None,
-                "score_val": None,
-                "score_test": None,
-                "feedback": f"job_timeout: exceeded {timeout}s (process killed)",
-                "elapsed": time.time() - start_time,
-                "resolved_optimizer": fallback_runtime.get("resolved_optimizer"),
-                "resolved_guide": fallback_runtime.get("resolved_guide"),
-                "resolved_logger": fallback_runtime.get("resolved_logger"),
-                "resolved_trainer_kwargs": fallback_runtime.get("resolved_trainer_kwargs", {}),
-                "resolved_optimizer_kwargs": fallback_runtime.get("resolved_optimizer_kwargs", {}),
-                "resolved_guide_kwargs": fallback_runtime.get("resolved_guide_kwargs", {}),
-                "resolved_logger_kwargs": fallback_runtime.get("resolved_logger_kwargs", {}),
-                "initial_state": {},
-                "final_state": {},
-                "best_state": {},
-                "prompt_tokens": 0,
-                "completion_tokens": 0,
-                "total_tokens": 0,
-            }
-        else:
-            # Process finished -- read result
-            result_path = Path(result_file)
-            if result_path.exists():
+                proc.terminate()
+                proc.join(timeout=5)
+                if proc.is_alive():
+                    proc.kill()
+                    proc.join()
+                feedback = f"job_timeout: exceeded {timeout}s (process killed)"
+            elif result.is_file():
                 try:
-                    payload = json.loads(result_path.read_text(encoding="utf-8"))
-                except Exception as exc:
-                    payload = {
-                        "status": "failed",
-                        "feedback": f"subprocess result unreadable: {exc}",
-                        "elapsed": time.time() - start_time,
-                        "resolved_optimizer": fallback_runtime.get("resolved_optimizer"),
-                        "resolved_guide": fallback_runtime.get("resolved_guide"),
-                        "resolved_logger": fallback_runtime.get("resolved_logger"),
-                        "resolved_trainer_kwargs": fallback_runtime.get("resolved_trainer_kwargs", {}),
-                        "resolved_optimizer_kwargs": fallback_runtime.get("resolved_optimizer_kwargs", {}),
-                        "resolved_guide_kwargs": fallback_runtime.get("resolved_guide_kwargs", {}),
-                        "resolved_logger_kwargs": fallback_runtime.get("resolved_logger_kwargs", {}),
-                        "initial_state": {},
-                        "final_state": {},
-                        "best_state": {},
-                        "prompt_tokens": 0,
-                        "completion_tokens": 0,
-                        "total_tokens": 0,
-                    }
+                    payload = json.loads(result.read_text(encoding="utf-8"))
+                    if not isinstance(payload, dict):
+                        raise TypeError("expected a job result object")
+                    return {**fallback, **payload}
+                except (OSError, ValueError, TypeError) as exc:
+                    feedback = f"subprocess result unreadable: {exc}"
             else:
-                payload = {
-                    "status": "failed",
-                    "feedback": f"subprocess crashed (no result file); status_hint={status_hint}; reason={bundle_error}",
-                    "elapsed": time.time() - start_time,
-                    "resolved_optimizer": fallback_runtime.get("resolved_optimizer"),
-                    "resolved_guide": fallback_runtime.get("resolved_guide"),
-                    "resolved_logger": fallback_runtime.get("resolved_logger"),
-                    "resolved_trainer_kwargs": fallback_runtime.get("resolved_trainer_kwargs", {}),
-                    "resolved_optimizer_kwargs": fallback_runtime.get("resolved_optimizer_kwargs", {}),
-                    "resolved_guide_kwargs": fallback_runtime.get("resolved_guide_kwargs", {}),
-                    "resolved_logger_kwargs": fallback_runtime.get("resolved_logger_kwargs", {}),
-                    "initial_state": {},
-                    "final_state": {},
-                    "best_state": {},
-                    "prompt_tokens": 0,
-                    "completion_tokens": 0,
-                    "total_tokens": 0,
-                }
-
-        payload.setdefault("resolved_optimizer", fallback_runtime.get("resolved_optimizer"))
-        payload.setdefault("resolved_guide", fallback_runtime.get("resolved_guide"))
-        payload.setdefault("resolved_logger", fallback_runtime.get("resolved_logger"))
-        payload.setdefault("resolved_trainer_kwargs", fallback_runtime.get("resolved_trainer_kwargs", {}))
-        payload.setdefault("resolved_optimizer_kwargs", fallback_runtime.get("resolved_optimizer_kwargs", {}))
-        payload.setdefault("resolved_guide_kwargs", fallback_runtime.get("resolved_guide_kwargs", {}))
-        payload.setdefault("resolved_logger_kwargs", fallback_runtime.get("resolved_logger_kwargs", {}))
-        payload.setdefault("initial_state", {})
-        payload.setdefault("final_state", {})
-        payload.setdefault("best_state", {})
-        payload.setdefault("prompt_tokens", 0)
-        payload.setdefault("completion_tokens", 0)
-        payload.setdefault("total_tokens", 0)
-
-        # Clean up temp file
-        try:
-            Path(result_file).unlink(missing_ok=True)
-        except Exception:
-            pass
-        try:
-            Path(result_tmp).unlink(missing_ok=True)
-        except Exception:
-            pass
-
-        return payload
+                feedback = f"subprocess crashed (no result file, exit code {proc.exitcode})"
+            return {**fallback, "feedback": feedback, "elapsed": time.monotonic() - start}
 
 
 __all__ = ["BenchRunner", "RunSummary"]

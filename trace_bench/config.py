@@ -4,14 +4,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 import json
+import math
 import uuid
 
 
 _LLM4AD_KNOBS = {
     "threads",
     "num_threads",
-    "optimizer_kwargs",
-    "eval_kwargs",
     "ps_steps",
     "ps_batches",
     "ps_candidates",
@@ -31,29 +30,39 @@ def _load_text(path: Path) -> str:
 
 def _load_yaml_or_json(path: Path) -> Dict[str, Any]:
     text = _load_text(path)
-    # Prefer YAML if available
     try:
-        import yaml  # type: ignore
-        data = yaml.safe_load(text)
-        if data is None:
-            return {}
-        if not isinstance(data, dict):
-            raise ValueError("Config must be a mapping at top-level")
-        return data
-    except Exception:
-        # Fallback to JSON for environments without PyYAML
+        import yaml
+    except ImportError:
+        data = json.loads(text)
+    else:
         try:
-            data = json.loads(text)
-            if not isinstance(data, dict):
-                raise ValueError("Config must be a mapping at top-level")
-            return data
-        except json.JSONDecodeError as exc:
-            raise ValueError(
-                f"Failed to parse config {path}. Install PyYAML or use JSON syntax. Error: {exc}"
-            )
+            data = yaml.safe_load(text)
+        except yaml.YAMLError as exc:
+            mark = getattr(exc, "problem_mark", None)
+            location = f" at line {mark.line + 1}, column {mark.column + 1}" if mark else ""
+            raise ValueError(f"Invalid YAML configuration{location}") from None
+    if data is None:
+        return {}
+    if not isinstance(data, dict):
+        raise ValueError("Config must be a mapping at top-level")
+    return data
+
+
+def _validate_seeds(seeds: List[int], owner: str) -> None:
+    """Reject duplicate jobs and implicit seed conversions."""
+    if (not isinstance(seeds, list) or not seeds or any(type(s) is not int for s in seeds)
+            or len(set(seeds)) != len(seeds)):
+        raise ValueError(f"{owner}: seeds must be a non-empty list of distinct integers")
+
+
+def default_timeout(mode: str) -> float:
+    """Use process isolation by default for paid CLI and UI runs."""
+    return 0.0 if mode == "stub" else 600.0
 
 
 def _as_dict(value: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    if value is not None and not isinstance(value, dict):
+        raise ValueError("Expected a mapping for options")
     return dict(value or {})
 
 
@@ -90,12 +99,13 @@ class TrainerConfig:
 
     def __post_init__(self) -> None:
         """Reject ambiguous overrides before creating jobs with duplicate identifiers."""
-        if self.seeds is not None and (
-            not isinstance(self.seeds, list) or not self.seeds
-            or any(type(seed) is not int for seed in self.seeds)
-            or len(set(self.seeds)) != len(self.seeds)
-        ):
-            raise ValueError(f"{self.id}: seeds must be a non-empty list of distinct integers")
+        if self.seeds is not None:
+            _validate_seeds(self.seeds, self.id)
+        for variant in self.params_variants:
+            for key in ("optimizer_kwargs", "eval_kwargs"):
+                if key in variant:
+                    location = "trainer" if key == "optimizer_kwargs" else "task"
+                    raise ValueError(f"Set {key} on the {location}, outside params_variants")
 
 
 @dataclass
@@ -115,31 +125,39 @@ class RunConfig:
     eval_kwargs: Dict[str, Any] = field(default_factory=dict)
     trainer_kwargs: Dict[str, Any] = field(default_factory=dict)
 
+    def validate(self) -> None:
+        """Check mutable settings again after CLI or UI overrides."""
+        _validate_seeds(self.seeds, "run")
+        if type(self.max_workers) is not int or self.max_workers < 1:
+            raise ValueError("max_workers must be a positive integer")
+        if type(self.fail_fast) is not bool:
+            raise ValueError("fail_fast must be a boolean")
+        if self.job_timeout is not None and (
+            type(self.job_timeout) not in (int, float) or not math.isfinite(self.job_timeout) or self.job_timeout < 0
+        ):
+            raise ValueError("job_timeout must be finite and non-negative")
+        if self.resume not in ("auto", "failed", "none"):
+            raise ValueError("Invalid resume mode: expected auto, failed or none")
+        if self.mode not in ("stub", "real"):
+            raise ValueError("Run mode must be stub or real")
+
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "RunConfig":
         runs_dir = data.get("runs_dir", data.get("runs_root", "runs"))
         mode = data.get("mode", "stub")
-        seeds = data.get("seeds")
-        if seeds is None:
-            seed = int(data.get("seed", 123))
-            seeds = [seed]
-        else:
-            seeds = [int(x) for x in (seeds or [])] or [123]
+        for name in ("tasks", "trainers", "tags"):
+            if name in data and not isinstance(data[name], list):
+                raise ValueError(f"{name} must be a list")
+        seeds = data.get("seeds", [data.get("seed", 123)])
 
         if "max_workers" in data:
             max_workers = data.get("max_workers")
         else:
             max_workers = data.get("n_concurrent", data.get("n-concurrent", 1))
-        max_workers = int(max_workers)
-        fail_fast = bool(data.get("fail_fast", False))
-
+        fail_fast = data.get("fail_fast", False)
         resume = data.get("resume", "auto")
-        if resume not in ("auto", "failed", "none"):
-            raise ValueError(f"Invalid resume mode: {resume!r}. Must be auto|failed|none")
-
-        job_timeout_raw = data.get("job_timeout", data.get("job-timeout"))
-        job_timeout = float(job_timeout_raw) if job_timeout_raw is not None else None
-
+        job_timeout = data.get("job_timeout", data.get("job-timeout"))
+        default_optimizer = _as_dict(data.get("optimizer_kwargs"))
         default_eval = _as_dict(data.get("eval_kwargs"))
         default_trainer_kwargs = _as_dict(data.get("trainer_kwargs"))
         default_trainer_kwargs.update(_extract_llm4ad_knobs(data))
@@ -147,36 +165,38 @@ class RunConfig:
         tags = [str(x) for x in (data.get("tags") or [])]
 
         tasks: List[TaskConfig] = []
-        for item in list(data.get("tasks", []) or []):
+        for index, item in enumerate(data.get("tasks", [])):
             if isinstance(item, str):
                 tasks.append(TaskConfig(id=item, eval_kwargs=dict(default_eval)))
             elif isinstance(item, dict):
                 task_id = item.get("id") or item.get("key") or item.get("task")
                 if not task_id:
-                    raise ValueError(f"Task entry missing id: {item}")
+                    raise ValueError(f"Task entry {index} is missing an ID")
                 eval_kwargs = dict(default_eval)
                 eval_kwargs.update(_as_dict(item.get("eval_kwargs")))
                 tasks.append(TaskConfig(id=str(task_id), eval_kwargs=eval_kwargs))
             else:
-                raise ValueError(f"Unsupported task entry: {item}")
+                raise ValueError(f"Task entry {index} must be a name or mapping")
 
         trainers: List[TrainerConfig] = []
-        for item in list(data.get("trainers", []) or []):
+        for index, item in enumerate(data.get("trainers", [])):
             if isinstance(item, str):
                 params_variants = [dict(default_trainer_kwargs)]
-                trainers.append(TrainerConfig(id=item, params_variants=params_variants))
+                trainers.append(TrainerConfig(id=item, params_variants=params_variants, optimizer_kwargs=dict(default_optimizer)))
                 continue
             if not isinstance(item, dict):
-                raise ValueError(f"Unsupported trainer entry: {item}")
+                raise ValueError(f"Trainer entry {index} must be a name or mapping")
 
             trainer_id = item.get("id") or item.get("name") or item.get("trainer") or item.get("key")
             if not trainer_id:
-                raise ValueError(f"Trainer entry missing id: {item}")
+                raise ValueError(f"Trainer entry {index} is missing an ID")
 
             params_variants = item.get("params_variants")
             if params_variants is None:
                 params = item.get("params") or item.get("trainer_kwargs") or {}
                 params_variants = [params]
+            if not isinstance(params_variants, list) or not all(isinstance(p, dict) for p in params_variants):
+                raise ValueError("params_variants must be a list of mappings")
             normalized_variants: List[Dict[str, Any]] = []
             for variant in list(params_variants or [{}]):
                 merged = dict(default_trainer_kwargs)
@@ -190,7 +210,7 @@ class RunConfig:
                     seeds=item.get("seeds"),
                     params_variants=normalized_variants,
                     optimizer=item.get("optimizer"),
-                    optimizer_kwargs=_as_dict(item.get("optimizer_kwargs")),
+                    optimizer_kwargs={**default_optimizer, **_as_dict(item.get("optimizer_kwargs"))},
                     guide=item.get("guide"),
                     guide_kwargs=_as_dict(item.get("guide_kwargs")),
                     logger=item.get("logger"),
@@ -199,9 +219,9 @@ class RunConfig:
             )
 
         if not trainers:
-            trainers = [TrainerConfig(id="PrioritySearch", params_variants=[dict(default_trainer_kwargs)])]
+            trainers = [TrainerConfig(id="PrioritySearch", params_variants=[dict(default_trainer_kwargs)], optimizer_kwargs=default_optimizer)]
 
-        return cls(
+        config = cls(
             run_id=data.get("run_id"),
             runs_dir=runs_dir,
             mode=mode,
@@ -217,6 +237,9 @@ class RunConfig:
             eval_kwargs=default_eval,
             trainer_kwargs=default_trainer_kwargs,
         )
+
+        config.validate()
+        return config
 
     def ensure_run_id(self) -> str:
         if not self.run_id:

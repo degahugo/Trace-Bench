@@ -43,8 +43,7 @@ litellm.suppress_debug_info = True
 secrets_local_path = os.path.join(os.path.dirname(__file__), 'secrets_local.py')
 if os.path.exists(secrets_local_path):
     from my_processing_agents import secrets_local
-# from optimize_veribench_agent import VeribenchGuide
-# from guide.guide import WebGuide as VeribenchGuide
+from guide.guide import VeribenchGuide
 
 def load_single_task(task_idx: int = 0) -> Dict[str, Any]:
     """

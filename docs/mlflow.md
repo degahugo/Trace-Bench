@@ -34,7 +34,7 @@ When a benchmark run begins, Trace-Bench creates an MLflow run and logs:
 | **Run name** | The Trace-Bench `run_id` (timestamp + hash) |
 | **Tags** | `trace_bench.run_id`, `trace_bench.run_dir` |
 | **Params** | Shallow scalar fields from the config snapshot, prefixed `cfg.*` (e.g. `cfg.mode`, `cfg.resume`, `cfg.max_workers`) |
-| **Artifacts** | `meta/config.snapshot.yaml`, `meta/manifest.json`, `results.csv`, `summary.json`, `meta/env.json`, `meta/git.json` -- uploaded under the `trace_bench` artifact path |
+| **Artifacts at completion** | `meta/config.snapshot.yaml`, `meta/manifest.json`, `results.csv`, `summary.json`, `meta/env.json`, `meta/git.json` -- uploaded under the `trace_bench` artifact path |
 
 Only scalar config values (string, int, float, bool, None) are logged as
 params. Nested structures like `tasks` and `trainers` are captured in the
@@ -42,17 +42,17 @@ artifact files instead.
 
 ### Job-level (`log_job_result`)
 
-Each completed job is logged as a **nested MLflow run** under the parent:
+Each completed job, including each reused result on resume, gets a nested run under the active Trace-Bench parent.
 
 | Category | Detail |
 |----------|--------|
 | **Nested run name** | `job:<job_id>` |
 | **Tags** | `trace_bench.parent_run_id`, `trace_bench.job_id`, `trace_bench.task_id`, `trace_bench.trainer_id`, `trace_bench.suite` |
-| **Metrics** | `score_initial`, `score_final`, `score_best`, `time_seconds` (numeric values only) |
+| **Metrics** | `score_val_initial`, `score_val_final`, `score_val`, `time_seconds` (numeric values only) |
 | **Params** | `status`, `resolved_trainer_kwargs` (JSON string), `resolved_optimizer_kwargs` (JSON string) |
 
 Nested runs ensure that repeated keys (e.g. multiple jobs reporting
-`score_best`) do not collide on the parent run.
+`score_val`) do not collide on the parent run.
 
 ### Run-level summary (`log_run_end`)
 
@@ -63,7 +63,11 @@ run:
 - `run.count_failed`
 - `run.count_skipped`
 
-The MLflow run is then ended.
+Trace-Bench uploads the six canonical files after the runner has finalized them.
+An interrupted benchmark closes its parent as failed and skips these uploads.
+If MLflow already has a caller-owned run or `MLFLOW_RUN_ID` is set, Trace-Bench
+leaves that run alone and skips mirroring. Tracking errors produce warnings
+with the operation and exception type.
 
 ---
 

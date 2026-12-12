@@ -41,12 +41,13 @@ def load_job_rows(run_dir: str | Path) -> List[Dict[str, Any]]:
     for r in rows:
         row = dict(r)
         meta = _read_json(run / "jobs" / str(r.get("job_id")) / "job_meta.json")
-        for name, v in ((meta.get("metrics_val_final") or {}) or {}).items():
+        sel = meta.get("selection") or {}
+        chosen = sel.get("chosen", "final")
+        for name, v in (meta.get(f"metrics_val_{chosen}") or {}).items():
             row[f"metric:{name}"] = v
         row["warnings"] = len(meta.get("warnings") or [])
-        sel = meta.get("selection") or {}
         row["selection"] = sel.get("rule", "")
-        if "params" in meta:
+        if "params" in meta and "variant" not in row:
             from trace_bench.results import variant_label
 
             row["variant"] = variant_label(meta.get("params"), meta.get("eval_kwargs"))
@@ -68,10 +69,18 @@ def pareto_rows(
 ) -> List[Dict[str, Any]]:
     """Rows annotated with ``on_front``; front first, then by the first metric."""
     pool = [r for r in rows if not only_ok or str(r.get("status")) == "ok"]
-    front = set(pareto_front(list(pool), list(metrics), set(minimize)))
+    groups: dict[tuple, list[int]] = {}
+    for i, row in enumerate(pool):
+        group = (row.get("task_id"), row.get("evaluation_split"), row.get("selection"),
+                 json.dumps(row.get("eval_kwargs"), sort_keys=True))
+        groups.setdefault(group, []).append(i)
+    front = {
+        group[i] for group in groups.values()
+        for i in pareto_front([pool[j] for j in group], list(metrics), set(minimize))
+    }
     out = []
     for i, r in enumerate(pool):
-        rec = {k: r.get(k) for k in ("job_id", "task_id", "trainer_id", "seed", "status")}
+        rec = {k: r.get(k) for k in ("job_id", "task_id", "trainer_id", "seed", "status", "evaluation_split", "selection")}
         rec.update({m: r.get(m) for m in metrics})
         rec["on_front"] = i in front
         out.append(rec)
@@ -87,32 +96,25 @@ def pareto_rows(
     return out
 
 
-def _per_example(run: Path, job_id: str, split: str) -> Optional[List[float]]:
-    ev = _read_json(run / "jobs" / job_id / "artifacts" / "evaluation.json")
-    part = ev.get(split) or {}
-    pe = part.get("per_example")
-    return pe if isinstance(pe, list) else None
-
-
 def paired_jobs(run_dir: str | Path, job_a: str, job_b: str, split: str = "val_final") -> Dict[str, Any]:
-    """Paired per-example comparison of two jobs (B - A) on the same split.
-
-    ``split`` is ``val_initial``, ``val_final`` or ``test``. Refuses jobs of
-    different tasks or with a different number of examples.
-    """
-    from trace_bench.stats import paired_comparison
+    """Compare B against A on matching examples from the same task and split."""
+    from trace_bench.stats import paired_evaluations
 
     run = Path(run_dir)
     meta_a = _read_json(run / "jobs" / job_a / "job_meta.json")
     meta_b = _read_json(run / "jobs" / job_b / "job_meta.json")
-    if meta_a.get("task_id") != meta_b.get("task_id"):
+    if not isinstance(meta_a, dict) or not isinstance(meta_b, dict):
+        return {"error": "invalid job metadata"}
+    if not meta_a.get("task_id") or meta_a.get("task_id") != meta_b.get("task_id"):
         return {"error": f"different tasks: {meta_a.get('task_id')} vs {meta_b.get('task_id')}"}
-    a, b = _per_example(run, job_a, split), _per_example(run, job_b, split)
-    if a is None or b is None:
-        return {"error": f"no per-example scores for split {split!r} (run predates evaluation.json?)"}
-    if len(a) != len(b):
-        return {"error": f"different example counts: {len(a)} vs {len(b)}"}
-    res = paired_comparison(a, b)
+    records = [_read_json(run / "jobs" / job / "artifacts" / "evaluation.json") for job in (job_a, job_b)]
+    if not all(isinstance(rec, dict) and isinstance(rec.get(split), dict) for rec in records):
+        return {"error": f"no per-example scores for split {split!r}"}
+    try:
+        res = paired_evaluations(records[0][split], records[1][split],
+                                 external=meta_a.get("source") == meta_b.get("source") == "external")
+    except ValueError as exc:
+        return {"error": str(exc)}
     res.update({"job_a": job_a, "job_b": job_b, "split": split, "task_id": meta_a.get("task_id")})
     return res
 
@@ -142,7 +144,7 @@ def build_compare_tab(gr: Any, ctx: Any) -> None:
     from trace_bench.ui.discovery import discover_runs
 
     gr.Markdown(
-        "Spread over seeds (ok jobs only), Pareto front over any two or more numeric columns, "
+        "Spread over seeds (ok jobs only), separate Pareto fronts by task, split and evaluation settings, "
         "paired per-example comparison of two jobs, and the warnings recorded per job."
     )
     runs_dir = gr.Textbox(value=ctx.runs_dir, label="runs_dir")
@@ -154,7 +156,7 @@ def build_compare_tab(gr: Any, ctx: Any) -> None:
         metrics = gr.Dropdown(choices=[], multiselect=True, label="Pareto metrics (2+)")
         minimize = gr.Dropdown(choices=[], multiselect=True, label="Lower is better")
     pareto_btn = gr.Button("Compute Pareto front")
-    pareto = gr.Dataframe(label="Pareto front (on_front first)", interactive=False)
+    pareto = gr.Dataframe(label="Pareto fronts by task and evaluation settings (on_front first)", interactive=False)
     with gr.Row():
         job_a = gr.Dropdown(choices=[], label="Job A (baseline)")
         job_b = gr.Dropdown(choices=[], label="Job B")

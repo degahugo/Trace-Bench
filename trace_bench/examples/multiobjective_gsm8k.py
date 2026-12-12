@@ -456,8 +456,8 @@ def build_trace_problem(**eval_kwargs):
 
     objective_config = ObjectiveConfig(
         mode=objective_mode,
-        weights={"error": 1.0, "tokens_in": 1e-3, "tokens_out": 1e-3},
-        minimize=frozenset({"error", "tokens_in", "tokens_out"}),
+        weights=eval_kwargs.get("objective_weights", {"error": 1.0, "tokens_in": 1e-3, "tokens_out": 1e-3}),
+        minimize=frozenset(eval_kwargs.get("objective_minimize", {"error", "tokens_in", "tokens_out"})),
         seed=seed,
     )
 

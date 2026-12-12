@@ -240,8 +240,8 @@ def build_trace_problem(**eval_kwargs):
 
     objective_config = ObjectiveConfig(
         mode=objective_mode,
-        weights={"base_loss": 1.0, "reg_loss": 1.0},
-        minimize=frozenset({"base_loss", "reg_loss"}),
+        weights=eval_kwargs.get("objective_weights", {"base_loss": 1.0, "reg_loss": 1.0}),
+        minimize=frozenset(eval_kwargs.get("objective_minimize", {"base_loss", "reg_loss"})),
         seed=seed,
     )
 

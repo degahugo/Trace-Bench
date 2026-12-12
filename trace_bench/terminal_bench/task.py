@@ -7,6 +7,7 @@ from typing import Any, Dict, Optional
 import json
 import os
 import shutil
+import uuid
 
 from trace_bench.terminal_bench import DEFAULT_HARBOR_DATASET
 from trace_bench.terminal_bench.atif import (
@@ -150,17 +151,17 @@ class TerminalBenchGuide(Guide):  # type: ignore[misc]
         tb_art_dir = artifact_dir / "terminal_bench"
         tb_art_dir.mkdir(parents=True, exist_ok=True)
 
-        template_path = tb_art_dir / "prompt_template.txt"
-        template_path.write_text(prompt_template, encoding="utf-8")
-
         self._eval_count += 1
         job_name = (
-            f"tracebench-{self._context.get('job_id','job')}-eval{self._eval_count:04d}"
+            f"tracebench-{self._context.get('job_id','job')}-eval{self._eval_count:04d}-{uuid.uuid4().hex[:12]}"
         )
+        template_path = tb_art_dir / f"{job_name}.prompt_template.txt"
+        with template_path.open("x", encoding="utf-8") as file:
+            file.write(prompt_template)
         jobs_dir = tb_art_dir / "harbor_jobs"
 
         agent_kwargs = dict(self.eval_kwargs.get("harbor_agent_kwargs") or {})
-        agent_kwargs.setdefault("prompt_template_path", str(template_path))
+        agent_kwargs["prompt_template_path"] = str(template_path)
         extra_env = dict(self.eval_kwargs.get("harbor_extra_env") or {})
         timeout_seconds = self.eval_kwargs.get("harbor_cli_timeout_seconds")
 
@@ -191,6 +192,10 @@ class TerminalBenchGuide(Guide):  # type: ignore[misc]
             self._write_json(
                 tb_art_dir / f"{job_name}.trial_result.json", result.trial_result
             )
+
+        if result.status != "ok" or result.score is None:
+            reason = result.job_result.get("trace_bench", {}).get("failure_reason", "evaluation_failed")
+            raise RuntimeError(f"Harbor evaluation failed ({reason}). See the Terminal-Bench job artifacts.")
 
         snippet = ""
         if result.trajectory_path and result.trajectory_path.exists():

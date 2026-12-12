@@ -55,7 +55,16 @@ setuptools.setup(
     description="Benchmarking framework for AI optimization algorithms built on OpenTrace",
     long_description=open("README.md", encoding="utf8").read(),
     long_description_content_type="text/markdown",
-    packages=setuptools.find_packages(include=["trace_bench*"]),
+    packages=setuptools.find_namespace_packages(
+        include=["trace_bench", "trace_bench.*", "benchmarks.hf_qa", "benchmarks.hf_qa.agents",
+                 "benchmarks.LLM4AD", "benchmarks.LLM4AD.benchmark_tasks", "benchmarks.LLM4AD.benchmark_tasks.*"],
+        exclude=["*.__pycache__", "*.tests", "*.tests.*"],
+    ),
+    package_data={
+        "trace_bench.examples.rag_research_team": ["cases.json"],
+        "benchmarks.hf_qa": ["hf_tasks.yaml"],
+        "benchmarks.LLM4AD.benchmark_tasks": ["index.json", "*/paras.yaml"],
+    },
     install_requires=install_requires,
     extras_require=extras_require,
     python_requires=">=3.9",

@@ -57,6 +57,7 @@ Usage in a YAML config::
 from __future__ import annotations
 
 import itertools
+from contextlib import nullcontext
 from typing import Any, Dict, List, Optional
 
 # ---------------------------------------------------------------------------
@@ -463,18 +464,14 @@ class DSPyTrainer(_TrainerBase):
                 "Install it with: pip install dspy-ai"
             )
 
-        # --- resolve dspy_lm, configure DSPy's global LM, restore on exit ---
+        # Limit the override to this compilation, including DSPy's worker contexts.
         resolved_lm: Any = None
         if isinstance(dspy_lm, str) and dspy_lm.lower() == "stub":
             resolved_lm = _make_stub_lm()
         elif dspy_lm is not None:
             resolved_lm = dspy_lm
 
-        prev_lm = getattr(_dspy.settings, "lm", None)
-        if resolved_lm is not None:
-            _dspy.configure(lm=resolved_lm)
-
-        try:
+        with _dspy.settings.context(lm=resolved_lm) if resolved_lm is not None else nullcontext():
             return self._train_inner(
                 guide=guide,
                 train_dataset=train_dataset,
@@ -504,9 +501,6 @@ class DSPyTrainer(_TrainerBase):
                 log_dir=log_dir,
                 verbose=verbose,
             )
-        finally:
-            if resolved_lm is not None and prev_lm is not None:
-                _dspy.configure(lm=prev_lm)
 
     def _train_inner(
         self,

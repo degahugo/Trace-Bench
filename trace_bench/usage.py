@@ -19,11 +19,12 @@ Example::
 """
 from __future__ import annotations
 
+import logging
 import threading
 import time
 from typing import Any, Dict, Optional
 
-__all__ = ["BudgetExceeded", "UsageLedger", "MeteredLLM"]
+__all__ = ["BudgetExceeded", "MeteredLLM", "UsageLedger", "token_counts"]
 
 
 class BudgetExceeded(RuntimeError):
@@ -57,12 +58,14 @@ class UsageLedger:
                 raise BudgetExceeded(f"{role}: call budget of {limit} reached")
             row["calls"] += 1
 
-    def record(self, role: str, seconds: float, prompt_tokens: int = 0, completion_tokens: int = 0) -> None:
+    def record(self, role: str, seconds: float, prompt_tokens: int = 0, completion_tokens: int = 0,
+               total_tokens: int = 0) -> None:
         with self._lock:
             row = self._row(role)
             row["seconds"] += seconds
             row["prompt_tokens"] += prompt_tokens
             row["completion_tokens"] += completion_tokens
+            row["total_tokens"] = row.get("total_tokens", 0) + max(total_tokens, prompt_tokens + completion_tokens)
 
     def calls(self, role: Optional[str] = None) -> int:
         with self._lock:
@@ -84,15 +87,21 @@ class UsageLedger:
             return out
 
 
-def _tokens(response: Any) -> tuple:
-    usage = getattr(response, "usage", None)
-    if usage is None and isinstance(response, dict):
-        usage = response.get("usage")
-    if usage is None:
-        return 0, 0
-    get = usage.get if isinstance(usage, dict) else (lambda k, d=0: getattr(usage, k, d))
-    return int(get("prompt_tokens", 0) or get("input_tokens", 0) or 0), \
-        int(get("completion_tokens", 0) or get("output_tokens", 0) or 0)
+def token_counts(usage: Any) -> tuple[int, int, int]:
+    """Read optional chat or responses counters without invalidating a successful call."""
+    def count(name: str) -> int:
+        """Ignore invalid counters from third-party response objects."""
+        try:
+            value = usage.get(name) if isinstance(usage, dict) else getattr(usage, name, None)
+            if isinstance(value, (str, int, float)) and not isinstance(value, bool):
+                return max(0, int(value))
+        except (TypeError, ValueError, OverflowError, AttributeError):
+            return 0
+        return 0
+
+    prompt = count("prompt_tokens") or count("input_tokens")
+    completion = count("completion_tokens") or count("output_tokens")
+    return prompt, completion, max(count("total_tokens"), prompt + completion)
 
 
 class MeteredLLM:
@@ -119,7 +128,13 @@ class MeteredLLM:
         self.ledger.reserve(self.role)
         start = time.perf_counter()
         response = self.llm(*args, **kwargs)
-        self.ledger.record(self.role, time.perf_counter() - start, *_tokens(response))
+        try:
+            usage = response.get("usage") if isinstance(response, dict) else getattr(response, "usage", None)
+            counts = token_counts(usage)
+        except Exception as exc:
+            logging.getLogger(__name__).warning("Usage unavailable (%s)", type(exc).__name__)
+            counts = (0, 0, 0)
+        self.ledger.record(self.role, time.perf_counter() - start, *counts)
         return response
 
     def __getattr__(self, name: str) -> Any:

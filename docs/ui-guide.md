@@ -16,15 +16,16 @@ Options:
 |------|---------|---------|
 | `--runs-dir` | `runs` | Root directory that holds run output folders |
 | `--tasks-root` | auto-detected | Path to benchmark task definitions |
-| `--share` | `False` | Create a public Gradio link |
+| `--share` | `False` | Publish an authenticated, read-only snapshot of run counts |
 | `--port` | Gradio default | Override the server port |
 
 The UI opens three tabs: **Launch Run**, **Browse Runs**, and **Job Inspector**.
 
-Keep this UI private. Anyone with access can launch paid jobs and read or
-write files on the runtime. In Colab, the [DEA notebook](../notebooks/10_dea_openrouter.ipynb)
-uses the kernel port proxy with the CLI. When calling the Python API directly
-in Colab, pass `share=False` to disable automatic public sharing.
+The operator interface binds to loopback, including in Colab. Use the private
+kernel port proxy as in the [DEA notebook](../notebooks/10_dea_openrouter.ipynb).
+Explicit `--share` requires `TRACE_BENCH_UI_PASSWORD` for the `reviewer`
+account. The shared view omits all launch, file, TensorBoard and custom tab controls.
+Local saves create a new YAML or JSON file directly inside the configs directory.
 
 ---
 
@@ -69,17 +70,25 @@ sources read their files directly and ignore editor changes.
 
 | Control | Purpose |
 |---------|---------|
-| **mode override** | Force `stub` or `real` regardless of config |
+| **mode override** | Blank inherits the source configuration. Generated configurations start in `stub`. |
 | **max_workers** | Override concurrency (`0` = keep config value) |
 | **resume** | Override resume mode (`auto`, `failed`, `none`) |
 | **logger override** | Replace the logger for every trainer (e.g. `TensorboardLogger`) |
-| **job_timeout** | Per-job timeout in seconds (`0` = keep config value) |
+| **job_timeout** | Blank inherits the configuration. An unspecified timeout defaults to 600 seconds in real mode and 0 in stub mode. Explicit 0 disables it. |
 | **force rerun** | Re-execute all jobs, ignoring prior results |
 | **verbose trainer** | Enable verbose logging output |
 
 Press **Run** to start. The **Run log** textbox and **Latest summary.json**
 panel update when the run finishes. **Refresh latest run view** reloads the
-most recent run at any time.
+most recent run at any time. **How to interrupt this run** displays instructions.
+Use the notebook or terminal interrupt control to stop the process.
+
+The setup tab maps steps and batch size to PrioritySearch, GEPA and
+OptimizeAnything. Candidates per step apply to PrioritySearch and live sessions.
+Explicit trainer overrides take precedence. NoOp ignores search budgets.
+Live sessions support scalar and weighted scoring. Use benchmark export
+for Pareto selection. A final human decision occurs on the last completed
+scheduled step. An early budget stop preserves the last accepted candidate.
 
 ---
 

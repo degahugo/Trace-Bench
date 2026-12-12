@@ -6,7 +6,7 @@ from typing import Any, Dict, List
 # trainable_params / frozen_params are applied by the runner to the model
 # (see runner._select_trainables) and never reach a trainer.
 _FILTERED_KWARGS = {"eval_kwargs", "optimizer_kwargs", "trainable_params", "frozen_params",
-                    "feedback_template", "human_feedback"}
+                    "feedback_template", "human_feedback", "allow_trainer_fallback"}
 _GEPA_TRAINERS = {"GEPA-Base", "GEPA-UCB", "GEPA-Beam"}
 
 
@@ -44,7 +44,7 @@ def _param_alias_map(algo_name: str) -> Dict[str, str]:
                 "ps_candidates": "num_candidates",
                 "ps_proposals": "num_proposals",
                 "ps_mem_update": "memory_update_frequency",
-        "batch_size": "train_batch_size",
+                "train_batch_size": "batch_size",
             }
         )
     if algo_name in _GEPA_TRAINERS:

@@ -9,11 +9,13 @@ import json
 import os
 import subprocess
 import sys
-import traceback
+import shlex
+import math
 
 from trace_bench.llm import DEFAULT_OPENROUTER_MODEL
-from trace_bench.config import RunConfig, load_config
-from trace_bench.results import RESULT_COLUMNS
+from trace_bench.config import RunConfig, load_config, default_timeout
+from trace_bench.artifacts import reject_inline_credentials
+from trace_bench.results import LEADERBOARD_COLUMNS, RESULT_COLUMNS
 from trace_bench.runner import BenchRunner
 from trace_bench.ui.discovery import (
     discover_runs,
@@ -21,18 +23,6 @@ from trace_bench.ui.discovery import (
     load_job_details,
     load_run_summary,
 )
-
-_LEADERBOARD_COLUMNS = [
-    "rank",
-    "task_id",
-    "suite",
-    "job_id",
-    "trainer_id",
-    "resolved_optimizer",
-    "score_val",
-    "score_test",
-    "time_seconds",
-]
 
 
 # ---------------------------------------------------------------------------
@@ -322,7 +312,7 @@ def _apply_overrides(
     mode: str,
     max_workers: int,
     resume: str,
-    job_timeout: float,
+    job_timeout: Optional[float],
     force: bool,
     logger_override: str | None = None,
 ) -> Tuple[RunConfig, bool]:
@@ -337,7 +327,7 @@ def _apply_overrides(
         cfg.max_workers = int(validated_workers)
     if resume:
         cfg.resume = resume
-    if validated_timeout and float(validated_timeout) > 0:
+    if validated_timeout is not None:
         cfg.job_timeout = float(validated_timeout)
     override = _normalize_logger_override(logger_override)
     if override is not None:
@@ -346,31 +336,51 @@ def _apply_overrides(
     return cfg, rerun_all
 
 
+def _tb_args(run_dir: str) -> List[str]:
+    """Bind the local viewer to loopback and preserve spaces in paths."""
+    return ["tensorboard", "--logdir", str(Path(run_dir) / "jobs"), "--host", "127.0.0.1"]
+
+
 def _tb_command(run_dir: str) -> str:
-    return f"tensorboard --logdir \"{Path(run_dir) / 'jobs'}\" --bind_all"
+    return shlex.join(_tb_args(run_dir))
 
 
 def _try_launch_tensorboard(run_dir: str) -> str:
-    cmd = _tb_command(run_dir)
-    default_url = "http://localhost:6006"
     try:
-        subprocess.Popen(cmd, shell=True)  # noqa: S603,S607
-        return (
-            f"TensorBoard started. Open: {default_url}\n"
-            f"If not reachable from your environment, run:\n{cmd}"
-        )
-    except Exception as exc:
-        return (
-            f"Could not launch TensorBoard automatically ({exc}).\n"
-            f"Run this command manually:\n{cmd}"
-        )
+        subprocess.Popen(_tb_args(run_dir))
+        return "TensorBoard started. Open http://localhost:6006"
+    except OSError:
+        return f"TensorBoard could not start. Try {_tb_command(run_dir)}"
+
+
+def _save_config(editor_text: str, save_path: str) -> str:
+    """Create a new YAML or JSON file inside the local configuration directory."""
+    if not editor_text.strip() or not save_path.strip():
+        return "Enter a configuration and file name."
+    root = Path(_default_configs_dir()).resolve()
+    p = Path(save_path.strip())
+    if not p.is_absolute() and p.parent == Path("."):
+        p = root / p
+    if p.parent.resolve() != root or p.suffix.lower() not in {".yaml", ".yml", ".json"}:
+        return "Choose a YAML or JSON file directly in the configs directory."
+    try:
+        import yaml
+        reject_inline_credentials(yaml.safe_load(editor_text))
+        root.mkdir(parents=True, exist_ok=True)
+        with p.open("x", encoding="utf-8") as dest:
+            dest.write(editor_text)
+        return f"Saved {p.name}"
+    except FileExistsError:
+        return "Choose a new file name. This configuration already exists."
+    except (OSError, ValueError, yaml.YAMLError):
+        return "Could not save. Check the format, permissions and credential references."
 
 
 def _validate_non_negative(name: str, value: Any) -> Optional[float]:
     if value is None or value == "":
         return None
     numeric = float(value)
-    if numeric < 0:
+    if not math.isfinite(numeric) or numeric < 0:
         raise ValueError(f"{name} must be >= 0")
     return numeric
 
@@ -510,7 +520,7 @@ def _compose_editor_config(mode: str, selected_tasks: List[str], selected_traine
     base, _key, default_model = _provider_defaults(provider, api_base, model_name)
     model = (model_name or "").strip() or default_model
     payload = {
-        "mode": mode or "real",
+        "mode": mode or "stub",
         "seeds": [123],
         "max_workers": 2,
         "resume": "auto",
@@ -584,7 +594,7 @@ def _run_config(
     mode: str,
     max_workers: int,
     resume: str,
-    job_timeout: float,
+    job_timeout: Optional[float],
     force: bool,
     logger_override: str | None = None,
 ) -> Tuple[str, str]:
@@ -592,9 +602,13 @@ def _run_config(
     if runs_dir_text:
         cfg.runs_dir = runs_dir_text
     cfg, rerun_all = _apply_overrides(cfg, mode, max_workers, resume, job_timeout, force, logger_override)
+    if cfg.job_timeout is None:
+        cfg.job_timeout = default_timeout(cfg.mode)
     runner = BenchRunner(cfg, tasks_root=tasks_root, job_timeout=cfg.job_timeout)
     summary = runner.run(force=rerun_all)
-    return f"Run complete: {summary.run_id} ({len(summary.results)} results)", summary.run_id
+    counts, code = summary.outcome()
+    status = "complete" if code == 0 else "incomplete"
+    return f"Run {status} · {summary.run_id} · {counts} · {cfg.mode}", summary.run_id
 
 
 def _unified_run(
@@ -607,7 +621,7 @@ def _unified_run(
     mode: str = "",
     max_workers: int = 0,
     resume: str = "",
-    job_timeout: float = 0,
+    job_timeout: Optional[float] = None,
     force: bool = False,
     logger_override: str | None = None,
     provider: str = "custom",
@@ -662,7 +676,7 @@ def _unified_run(
     except ValueError as exc:
         return f"Invalid input: {exc}", ""
     except Exception as exc:
-        return f"Run failed: {exc}\n{traceback.format_exc()}", ""
+        return f"Run failed ({type(exc).__name__}). Check the local run log.", ""
 
 
 # ---------------------------------------------------------------------------
@@ -702,11 +716,16 @@ def _resume_run(
         else:
             cfg.run_id = None  # generate fresh run_id
 
+        if cfg.job_timeout is None:
+            cfg.job_timeout = default_timeout(cfg.mode)
         runner = BenchRunner(cfg, tasks_root=tasks_root, job_timeout=cfg.job_timeout)
         summary = runner.run(force=False)
-        return f"Resume complete: {summary.run_id} ({len(summary.results)} results)", summary.run_id
+        if summary.results:
+            counts, code = summary.outcome()
+            return f"Resume {'incomplete' if code else 'complete'} · {summary.run_id} · {counts}", summary.run_id
+        return f"Resume incomplete · {summary.run_id} · no results", summary.run_id
     except Exception as exc:
-        return f"Resume failed: {exc}\n{traceback.format_exc()}", ""
+        return f"Resume failed ({type(exc).__name__}). Check the run identity and configuration.", ""
 
 
 # ---------------------------------------------------------------------------
@@ -751,19 +770,6 @@ def build_ui(
             return Path(config_path).read_text(encoding="utf-8")
         except Exception as exc:
             return f"# Error reading config: {exc}"
-
-    def _save_config(editor_text: str, save_path: str):
-        if not editor_text.strip():
-            return "Nothing to save (editor is empty)."
-        if not save_path.strip():
-            return "No save path specified."
-        try:
-            p = Path(save_path)
-            p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_text(editor_text, encoding="utf-8")
-            return f"Saved to {p}"
-        except Exception as exc:
-            return f"Save failed: {exc}"
 
     def _refresh_runs(runs_dir_text: str):
         recs = discover_runs(runs_dir_text)
@@ -845,7 +851,7 @@ def build_ui(
         filtered = _filter_rows(rows, suite_selected, status_selected, trainer_selected, task_selected)
         all_headers, _ = _rows_to_table(rows, fallback_headers=list(RESULT_COLUMNS))
         headers, data = _rows_to_table(filtered, fallback_headers=all_headers)
-        leader_headers, leader_data = _rows_to_table(leaderboard, fallback_headers=_LEADERBOARD_COLUMNS)
+        leader_headers, leader_data = _rows_to_table(leaderboard, fallback_headers=LEADERBOARD_COLUMNS)
         return (
             cfg_text,
             gr.Dataframe(headers=headers, value=data),
@@ -1013,7 +1019,7 @@ def build_ui(
                     with gr.Column(scale=5):
                         gr.Markdown("### Run controls")
                         with gr.Row():
-                            mode = gr.Dropdown(choices=["", "stub", "real"], value="real", label="mode override")
+                            mode = gr.Dropdown(choices=["", "stub", "real"], value="", label="Mode override (blank inherits config)")
                             max_workers = gr.Number(value=0, label="max_workers (0=keep)", minimum=0, precision=0)
                             resume = gr.Dropdown(choices=["", "auto", "failed", "none"], value="", label="resume")
                             logger_override = gr.Dropdown(
@@ -1025,13 +1031,13 @@ def build_ui(
                             verbose_trainer = gr.Checkbox(value=False, label="verbose trainer/log output")
                         with gr.Row():
                             job_timeout = gr.Number(
-                                value=0, label="job_timeout seconds (0=keep)", minimum=0, precision=0
+                                value=None, label="Timeout in seconds (blank inherits config, 0 disables)", minimum=0
                             )
                             force = gr.Checkbox(value=False, label="force rerun")
 
                         with gr.Row():
                             run_btn = gr.Button("Run", variant="primary")
-                            stop_btn = gr.Button("Stop (manual)", variant="stop")
+                            stop_btn = gr.Button("How to interrupt this run")
                         run_log = gr.Textbox(label="Run log", lines=4)
                         last_run_id = gr.Textbox(label="Last run_id", interactive=False)
 
@@ -1279,16 +1285,27 @@ def launch_ui(
     port: Optional[int] = None,
     extra_tabs: Optional[Sequence[Tuple[str, TabBuilder]]] = None,
 ) -> int:
-    demo = build_ui(runs_dir, tasks_root=tasks_root, extra_tabs=extra_tabs)
-    if demo is None:
-        print("Gradio is not installed. Install with: pip install gradio")
-        return 1
+    launch_kwargs: Dict[str, Any] = {"share": bool(share)}
+    if share:
+        password = os.getenv("TRACE_BENCH_UI_PASSWORD")
+        if not password:
+            raise ValueError("Set TRACE_BENCH_UI_PASSWORD to share read-only run counts.")
+        gr = _import_gradio()
+        if gr is None:
+            return 1
+        with gr.Blocks() as demo:
+            gr.Markdown("## Trace-Bench run counts")
+            gr.Dataframe(headers=["Run", "OK", "Failed", "Skipped"], interactive=False,
+                         value=[[r.run_id, *(r.counts.get(k, 0) for k in ("ok", "failed", "skipped"))]
+                                for r in discover_runs(runs_dir)])
+        launch_kwargs["auth"] = ("reviewer", password)
+    else:
+        demo = build_ui(runs_dir, tasks_root=tasks_root, extra_tabs=extra_tabs)
+        if demo is None:
+            print("Gradio is not installed. Install with: pip install gradio")
+            return 1
+        launch_kwargs["server_name"] = "127.0.0.1"
 
-    # Auto-detect Colab for share
-    if share is None:
-        share = "google.colab" in sys.modules
-
-    launch_kwargs: Dict[str, Any] = {"share": share}
     if port is not None:
         launch_kwargs["server_port"] = port
     demo.launch(**launch_kwargs)

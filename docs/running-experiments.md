@@ -62,12 +62,15 @@ Key flags:
 | `--job-timeout` | mode-dependent when unset | Per-job timeout in seconds (CLI defaults to 0 in stub mode, 600 in real mode) |
 | `--logger` | config | Override logger for all trainers (`ConsoleLogger`, `none`, etc.) |
 
+The run command returns exit code `1` for any failure, `2` when nothing succeeded and there were no failures, and `0` when at least one job succeeded without failures. Skips are reported separately.
+
 ### ui
 
 Launch the Gradio results dashboard.
 
 ```bash
 trace-bench ui --runs-dir runs
+# Read-only counts only. Set TRACE_BENCH_UI_PASSWORD first.
 trace-bench ui --runs-dir runs --share --port 7860
 ```
 

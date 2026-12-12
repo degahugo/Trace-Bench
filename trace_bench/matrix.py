@@ -46,7 +46,7 @@ def task_suite(task_id: str) -> str:
 
 
 # Params applied by the runner, not passed to trainers: they still define the job.
-JOB_SETTINGS = ("trainable_params", "frozen_params", "feedback_template", "human_feedback")
+JOB_SETTINGS = ("trainable_params", "frozen_params", "feedback_template", "human_feedback", "allow_trainer_fallback")
 
 
 def resolve_job_kwargs(task: TaskConfig, trainer: TrainerConfig, params: Dict[str, Any]) -> Dict[str, Any]:
@@ -90,7 +90,9 @@ class JobSpec:
 
 
 def expand_matrix(config: RunConfig) -> List[JobSpec]:
+    config.validate()
     jobs: List[JobSpec] = []
+    seen: Dict[str, int] = {}
     for task in config.tasks:
         for trainer in config.trainers:
             variants = trainer.params_variants or [{}]
@@ -98,6 +100,9 @@ def expand_matrix(config: RunConfig) -> List[JobSpec]:
                 for seed in trainer.seeds or config.seeds:
                     resolved = resolve_job_kwargs(task, trainer, params)
                     job_id = compute_job_id(task.id, trainer.id, resolved, seed)
+                    if job_id in seen:
+                        raise ValueError(f"duplicate job {job_id} at entries {seen[job_id]} and {len(jobs) + 1}")
+                    seen[job_id] = len(jobs) + 1
                     jobs.append(
                         JobSpec(
                             job_id=job_id,

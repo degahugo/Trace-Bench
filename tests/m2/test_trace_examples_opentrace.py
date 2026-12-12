@@ -41,6 +41,7 @@ def test_opentrace_trace_examples_run_in_stub_mode():
                     "id": "GEPA-Base",
                     "params_variants": [
                         {
+                            "allow_trainer_fallback": True,
                             "gepa_iters": 1,
                             "gepa_train_bs": 1,
                             "gepa_merge_every": 1,

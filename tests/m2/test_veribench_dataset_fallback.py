@@ -162,7 +162,9 @@ def test_build_bundle_from_dataset(monkeypatch):
         "binary_search": 0, "bubble_sort": 1, "insertion_sort": 2,
     })
 
-    bundle = build_bundle("binary_search")
+    with pytest.raises(NotImplementedError, match="heuristic"):
+        build_bundle("binary_search")
+    bundle = build_bundle("binary_search", {"allow_heuristic": True})
     required = {"param", "guide", "train_dataset", "optimizer_kwargs", "metadata"}
     assert required.issubset(bundle.keys())
     assert bundle["metadata"]["benchmark"] == "veribench"

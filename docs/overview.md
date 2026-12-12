@@ -100,11 +100,7 @@ These files are the source of truth. MLflow and TensorBoard are optional mirrors
 Trace-Bench depends on Trace/OpenTrace (`opto`). Install it first, then Trace-Bench:
 
 ```bash
-# Option A (preferred if published):
-pip install trace-opt
-
-# Option B (editable sibling checkout):
-git clone https://github.com/AgentOpt/Trace.git ../OpenTrace
+pip install "git+https://github.com/AgentOpt/Trace.git@40f4596ebc739a1a0d0d014a559f1754c5359639"
 pip install -e ../OpenTrace
 
 # Then install Trace-Bench

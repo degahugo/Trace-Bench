@@ -2,7 +2,9 @@
 
 A benchmarking framework for evaluating LLM-as-optimizer algorithms, built on [OpenTrace](https://github.com/AgentOpt/Trace).
 
-Trace-Bench provides a **CLI**, **Gradio UI**, and **notebook workflows** to run reproducible experiments across LLM4AD, VeriBench, KernelBench, HuggingFace QA, and Terminal-Bench via Harbor with fair comparisons between trainers, optimizers, and LLM backends.
+Trace-Bench provides a **CLI**, **Gradio UI**, and **notebook workflows** to run reproducible experiments across LLM4AD, VeriBench, HuggingFace QA, DEA and Terminal-Bench via Harbor with fair comparisons between trainers, optimizers, and LLM backends.
+
+KernelBench has standalone scripts under `benchmarks/` and is outside the task registry.
 
 **Full documentation:** [docs/](docs/README.md)
 
@@ -19,15 +21,8 @@ Both compare NoOpTrainer with PrioritySearch and OptoPrime on separate train, va
 git clone https://github.com/AgentOpt/Trace-Bench.git
 cd Trace-Bench
 
-# Trace-Bench depends on Trace/OpenTrace (`opto`).
-# Install one of the following before running commands:
-
-# Option A (preferred if published in your environment):
-pip install trace-opt
-
-# Option B (editable sibling checkout):
-git clone https://github.com/AgentOpt/Trace.git ../OpenTrace
-pip install -e ../OpenTrace
+# Use the tested OpenTrace revision for ObjectiveConfig and trainer compatibility.
+pip install "git+https://github.com/AgentOpt/Trace.git@40f4596ebc739a1a0d0d014a559f1754c5359639"
 
 # Install Trace-Bench (core)
 pip install -e .
@@ -39,7 +34,9 @@ pip install -e ".[terminal-bench]"  # Terminal-Bench 2.0 via Harbor
 pip install -e ".[all-external]"  # everything
 ```
 
-Note: the `terminal-bench` extra installs Harbor, which currently requires Python >=3.12.
+The `terminal-bench` extra installs Harbor and requires Python >=3.12.
+The tested OpenTrace revision supports DEA. Native GEPA availability depends on the OpenTrace build.
+Use `trace-bench list-trainers --all` to check availability. See the [config reference](docs/config-reference.md#trainer-config) for explicit compatibility settings.
 
 ## Quick Start
 
@@ -50,7 +47,8 @@ trace-bench list-tasks
 # Run a smoke test (stub mode, no API keys needed)
 trace-bench run --config configs/smoke.yaml --runs-dir runs
 
-# Launch the Gradio UI
+# Install the optional UI dependency and launch locally
+pip install gradio==5.50.0
 trace-bench ui --runs-dir runs
 ```
 
@@ -173,7 +171,7 @@ Algorithm design tasks from [LLM4AD](https://github.com/Optima-CityU/LLM4AD): op
 Config-driven QA tasks under `hf:*`: HotpotQA, BBEH, MuSiQue, GSM8K, ARC-Challenge, QASC, DROP, QuALITY, and Qasper. Install with `pip install -e ".[hf]"`.
 
 ### VeriBench (~140 tasks)
-Formal verification tasks translating Python to Lean 4. Integrated via `trace_bench/veribench_adapter.py` with dual discovery: local entrypoint module or [HuggingFace dataset](https://huggingface.co/datasets/allenanie/veribench_with_prompts) fallback.
+These tasks translate Python to Lean 4. Use a local verifier entrypoint for formal evaluation. The [dataset fallback](https://huggingface.co/datasets/allenanie/veribench_with_prompts) requires explicit `eval_kwargs.allow_heuristic: true`. Its `lean_heuristic` score measures text features only. The runner skips the task when verification is unavailable and heuristic scoring is disabled.
 
 ### KernelBench
 CUDA kernel optimization with remote evaluation server. See `benchmarks/KernelBench/README.md`.

@@ -382,8 +382,15 @@ class StudentLab:
         """Run one budgeted development step or seal the exercise and compare on held-out cases."""
         with self.lock:
             history = self.trials()
-            if any(t["kind"] == "test" for t in history):
-                raise ValueError("The pair has already frozen its final candidate.")
+            frozen = [t for t in history if t["kind"] == "test"]
+            for attempt in frozen:
+                if (not freeze or attempt["status"] not in {"failed", "interrupted"}
+                        or (task, arch, parent) != (attempt["task"], attempt["architecture"], attempt["parent"])
+                        or any(k in attempt for k in ("baseline", "scores", "score"))):
+                    raise ValueError("The pair has already frozen its final candidate.")
+                with self.db() as db:
+                    if db.execute("select 1 from calls where trial=? and role='test'", (attempt["id"],)).fetchone():
+                        raise ValueError("The frozen candidate has already dispatched a test call.")
             complete = [t for t in history if t["task"] == task and t["status"] == "complete"]
             prior = next((t for t in complete if t["id"] == parent), None)
             if not complete and self.limits["test"] < self.split_size(task) * 4:
@@ -422,6 +429,8 @@ class StudentLab:
                     if source in previous and type(previous[source]) is type(initial):
                         state[name] = previous[source]
                         restored[name] = source
+            if any(_encode(t["state"]) != _encode(state) for t in frozen):
+                raise ValueError("The frozen candidate cannot be changed during recovery.")
             targets = list(state) if targets is None else targets
             if method == "OptoPrimeV2" and "memory" in targets:
                 raise ValueError("Select agent nodes for OptoPrimeV2; use feedback search to train memory.")
