@@ -43,3 +43,31 @@ def test_notebook_11_runs_offline(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     assert res["sessions"]["auto"]["decisions"]["requests"] == 0
     for name in ("slide1_sessions.png", "slide2_benchmark.png", "slide3_test.png"):
         assert (tmp_path / "runs" / "figures" / name).stat().st_size > 10_000
+
+
+def test_j7_contract(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The student entry point and the slides agree and the rehearsal never needs a credential."""
+    import runpy
+    from xml.etree import ElementTree
+    from zipfile import ZipFile
+
+    cells = json.loads(NOTEBOOK.read_text())["cells"]
+    source = ["".join(c["source"]) for c in cells]
+    assert "J7" in source[0] and "§11" in source[0]
+    assert "360" in source[35] and "295" in source[35] and "H₀" in source[35]
+    with ZipFile(REPO_ROOT / "docs" / "devoir-2-j7.pptx") as deck:
+        for i in (1, 2):
+            xml = ElementTree.fromstring(deck.read(f"ppt/slides/slide{i}.xml"))
+            slide = " ".join(xml.itertext())
+            assert "360" in slide and "30" in slide and "24" in slide
+            assert "80 appels" not in slide and "≤ 5 appels" not in slide
+    monkeypatch.setenv("TB_STUDENT_UI", "0")
+    monkeypatch.setenv("TB_RUNS_DIR", str(tmp_path / "instructor"))
+    monkeypatch.delenv("TB_MODE", raising=False)
+    monkeypatch.setenv("TRACE_LITELLM_MODEL", "fake")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "unused")
+    monkeypatch.chdir(REPO_ROOT)
+    script = tmp_path / "rehearsal.py"
+    script.write_text("\n".join(source[i] for i in (2, 3, 36, 38)))
+    scope = runpy.run_path(str(script))
+    assert scope["MODE"] == "stub" and "workshop" not in scope

@@ -20,6 +20,7 @@ from filelock import FileLock, Timeout
 
 from trace_bench.architectures import applicable_architectures, apply_architecture
 from trace_bench.hitl import (
+    Decision,
     FeedbackPolicy,
     HumanGate,
     SelectionPolicy,
@@ -40,11 +41,75 @@ TRACES = ("off", "native", "otel") + (("sysmon", "native+sysmon") if hasattr(sys
 METHODS = ("evaluate", "feedback search", "score search", "OptoPrimeV2")
 BATCHES = ("sequential", "shuffle", "with replacement")
 CALLS = {"single_llm": 1, "harness": 3, "langgraph3": 3, "native": 3}
+TARGET_BYTES = 8192
 
 
 def _encode(value: Any) -> str:
     """Serialize a payload identically for the wire, history and UI."""
     return json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+
+
+def _unique_targets(pairs: list[tuple[str, Any]]) -> dict:
+    """Reject ambiguous JSON updates instead of accepting the last duplicate key."""
+    if len(dict(pairs)) != len(pairs):
+        raise ValueError("Duplicate optimizer target.")
+    return dict(pairs)
+
+
+def _receipt(decision: Decision) -> dict:
+    """Keep provenance without duplicating document text or exposing responder errors."""
+    return {
+        "id": decision.request_id,
+        "status": decision.status,
+        "source": decision.source,
+        "latency_s": decision.latency_s,
+        "edited": decision.edited,
+        "draft": decision.draft,
+    }
+
+
+def compare_cases(before: list[dict], after: list[dict]) -> dict:
+    """Compare the same documents, regardless of ordering, without dropping regressions."""
+    reference = {r["case"]: r for r in before}
+    if (
+        not reference
+        or len(reference) != len(before)
+        or len(before) != len(after)
+        or reference.keys() != {r["case"] for r in after}
+    ):
+        raise ValueError("Both trials must have the same distinct cases.")
+    pairs = []
+    for current in after:
+        old = reference[current["case"]]
+        pairs.append(
+            {
+                "case": current["case"],
+                "before": old["score"],
+                "after": current["score"],
+                "gain": current["score"] - old["score"],
+                "quality_gain": current["quality"] - old["quality"],
+                "call_change": current["calls"] - old["calls"],
+            }
+        )
+    gains = [p["gain"] for p in pairs]
+    return {
+        "cases": pairs,
+        "gain": mean(gains),
+        "wins": sum(g > 0 for g in gains),
+        "ties": gains.count(0),
+        "losses": sum(g < 0 for g in gains),
+    }
+
+
+def _batch_indices(size: int, batch: int, sampling: str, seed: int, offset: int) -> list[int]:
+    """Use one deterministic schedule for both the preview and the actual trial."""
+    rng = random.Random(seed)
+    if sampling == "with replacement":
+        return rng.choices(range(size), k=batch)
+    ids = list(range(size))
+    if sampling == "shuffle":
+        rng.shuffle(ids)
+    return [ids[(offset + i) % size] for i in range(batch)]
 
 
 def _forward(model: Any, x: Any, mode: str) -> tuple[Any, dict]:
@@ -131,17 +196,30 @@ class StudentLab:
         directory: Path,
         *,
         mode: str = "stub",
-        rag: int = 96,
-        optimizer: int = 8,
+        rag: int | None = None,
+        optimizer: int | None = None,
         reserve: int = 24,
-        rag_input: int = 32768,
+        rag_input: int | None = None,
         optimizer_input: int = 65536,
-        rag_output: int = 1024,
+        rag_output: int | None = None,
         optimizer_output: int = 3072,
         call_penalty: float = 0.01,
         dea_csv: Path | None = None,
         transport: Callable[..., Any] | None = None,
+        j7: bool = False,
+        revision: str = "",
     ) -> None:
+        # The original lab's total includes the reserve. Keep its saved configuration unchanged.
+        if type(j7) is not bool or not isinstance(revision, str):
+            raise ValueError("Expected a J7 flag and a build revision string.")
+        if rag is None:
+            rag = 360 + reserve if j7 and type(reserve) is int else 96
+        if optimizer is None:
+            optimizer = 30 if j7 else 8
+        if rag_input is None:
+            rag_input = 131072 if j7 else 32768
+        if rag_output is None:
+            rag_output = 4096 if j7 else 1024
         if (
             mode not in ("real", "stub")
             or any(
@@ -158,6 +236,12 @@ class StudentLab:
         self.directory.mkdir(parents=True, exist_ok=True)
         self.dea_csv = Path(dea_csv) if dea_csv else None
         self.tasks = (*TASKS, "dea:custom") if self.dea_csv else TASKS
+        self.j7 = j7
+        self.revision = revision
+        if j7:
+            self.tasks = ("dea:custom" if self.dea_csv else "dea:demo",)
+            if reserve < 2 * CALLS["harness"] * self.split_size(self.tasks[0]):
+                raise ValueError("Reserve enough test calls for two harnesses.")
         self.csv_digest = self._csv_digest()
         self.path = self.directory / "workshop.sqlite"
         self.lock = FileLock(str(self.path) + ".lock", timeout=0)
@@ -171,14 +255,16 @@ class StudentLab:
         }
         if any(not m.startswith("openrouter/") for m in self.models.values()):
             raise ValueError("Student models must use the openrouter/ provider prefix.")
-        config = _encode(
-            [mode, self.limits, self.inputs, self.outputs, self.models, call_penalty, self.csv_digest]
-        )
+        identity = [mode, self.limits, self.inputs, self.outputs, self.models, call_penalty, self.csv_digest]
+        if j7:
+            self.fingerprint = self._preflight()
+            identity.extend(["j7-v1", revision, self.fingerprint])
+        config = _encode(identity)
         with self.db() as db:
             db.execute("create table if not exists config (id integer primary key, value text)")
             db.execute("insert or ignore into config values (1,?)", (config,))
             if db.execute("select value from config").fetchone()[0] != config:
-                raise ValueError("This pair already has a different model, mode or budget configuration.")
+                raise ValueError("This pair already has a different configuration, dataset or build.")
             db.execute("create table if not exists trials (id integer primary key, data text not null)")
             db.execute("create table if not exists reference (task text primary key, data text)")
             db.execute("create table if not exists calls (trial integer, role text, payload text)")
@@ -208,6 +294,63 @@ class StudentLab:
             for chunk in iter(lambda: stream.read(1024 * 1024), b""):
                 digest.update(chunk)
             return digest.hexdigest()
+
+    def _preflight(self) -> str:
+        """Check the assigned split privately, including the last row, before any paid call."""
+        task = self.tasks[0]
+        try:
+            bundle = self.bundle(task, "harness", test=True)
+        except (ValueError, OSError) as exc:
+            raise ValueError("Check the assigned DEA split, unique IDs, inputs and embedding backend.") from exc
+        contract = bundle["param"].contract
+        digest = hashlib.sha256()
+        package = Path(__file__).parent
+        for name in (
+            "student_lab.py",
+            "architectures/patterns.py",
+            "dea/task.py",
+            "dea/data.py",
+            "dea/generation.py",
+            "dea/evaluation.py",
+        ):
+            digest.update((package / name).read_bytes())
+        if self.mode == "real":
+            from trace_bench.dea.runtime import resolve_root
+
+            encoder = os.getenv("DEA_EMBEDDING_MODEL")
+            if not encoder or (Path(encoder).is_absolute() and not Path(encoder).is_dir()):
+                raise ValueError("Select an installed DEA embedding model.")
+            digest.update(encoder.encode())
+            root = resolve_root(None, auto_clone=False)
+        seen = set()
+        for split in ("train", "validate", "test"):
+            ds = bundle[split + "_dataset"]
+            for x, (ref,) in zip(ds["inputs"], ds["infos"]):
+                try:
+                    if self.mode == "real" and self.dea_csv:
+                        solution = ref.get("dea_solution_path") or ref.get("solution_path")
+                        if not solution:
+                            raise ValueError("Missing DEA reference")
+                        raw = (root / solution).read_bytes()
+                        plan = json.loads(raw).get("plan")
+                        if not isinstance(plan, list) or not plan or not all(isinstance(s, dict) for s in plan):
+                            raise ValueError("Missing DEA plan")
+                        digest.update(hashlib.sha256(raw).digest())
+                    text = contract.render(contract.split(x)[0])
+                except (OSError, ValueError, TypeError, AttributeError) as exc:
+                    raise ValueError("Check the assigned DEA sources and reference solutions.") from exc
+                normalized = " ".join(text.split()).casefold()
+                if not normalized or normalized in seen:
+                    raise ValueError("The assignment needs distinct nonempty document inputs.")
+                seen.add(normalized)
+                digest.update(hashlib.sha256(text.encode()).digest())
+                # Reserve room for two bounded state fields plus a generated plan or draft.
+                if (
+                    len(_encode(text).encode()) + 2 * TARGET_BYTES + 8 * self.outputs["rag"] + 256
+                    > self.inputs["rag"]
+                ):
+                    raise ValueError("Insufficient input byte limit for documents, prompts, memory and drafts.")
+        return digest.hexdigest()
 
     @contextmanager
     def db(self) -> Iterator[sqlite3.Connection]:
@@ -361,6 +504,51 @@ class StudentLab:
             "optimizer": candidates if optimize else 0,
         }
 
+    def final_plan(self, task: str, parent: int) -> dict:
+        """Bind the final preview and its cost to a saved candidate and its clean reference."""
+        history = self.trials()
+        rows = [t for t in history if t["task"] == task and t["kind"] == "trial" and t["status"] == "complete"]
+        prior = next((t for t in rows if t["id"] == parent), None)
+        if not prior:
+            raise ValueError("Choose a completed parent for this dataset.")
+        baseline = rows[0]
+        if self.j7:
+            if prior["architecture"] != "harness":
+                raise ValueError("Choose a harness for the final comparison.")
+            if not prior.get("harness_base"):
+                raise ValueError("Select the initial harness or a memory transfer and its descendants.")
+            baseline = next(t for t in rows if t["id"] == prior["harness_base"])
+        with self.db() as db:
+            sealed = db.execute("select 1 from reference where task=?", (task,)).fetchone()
+        same = prior["architecture"] == baseline["architecture"] and prior["state"] == baseline["state"]
+        calls = (0 if sealed else CALLS[baseline["architecture"]]) + (0 if same else CALLS[prior["architecture"]])
+        return {
+            "task": task,
+            "parent": parent,
+            "baseline_id": baseline["id"],
+            "generation": len(history),
+            "state": hashlib.sha256(_encode(prior["state"]).encode()).hexdigest(),
+            "calls": self.split_size(task) * calls,
+        }
+
+    def training_plan(self, task: str, parent: int, batch: int, sampling: str) -> dict:
+        """Match siblings by optimization depth. Start the new harness phase on document three."""
+        self.estimate(task, "single_llm", "feedback search", batch, 1)
+        prior = next(
+            (
+                r
+                for r in self.trials()
+                if r["id"] == parent and r["task"] == task and r["kind"] == "trial" and r["status"] == "complete"
+            ),
+            None,
+        )
+        if not prior or sampling not in BATCHES:
+            raise ValueError("Select a valid training parent and sampling method.")
+        seed = prior["steps"]
+        offset = prior["cursor"] if sampling == "sequential" else 0
+        indices = _batch_indices(self.split_size(task), batch, sampling, seed, offset)
+        return {"seed": seed, "indices": indices}
+
     def run(
         self,
         task: str,
@@ -378,9 +566,18 @@ class StudentLab:
         selection: str | SelectionPolicy = "never",
         gate: HumanGate | None = None,
         freeze: bool = False,
+        transfer: bool = False,
+        objective: str | None = None,
+        confirmation: dict | None = None,
     ) -> dict:
         """Run one budgeted development step or seal the exercise and compare on held-out cases."""
         with self.lock:
+            if task not in self.tasks:
+                raise ValueError("Unsupported workshop dataset")
+            if transfer and (not self.j7 or arch != "harness" or method != "evaluate" or freeze):
+                raise ValueError("Use memory transfer only when evaluating a J7 harness.")
+            if self.j7 and self._preflight() != self.fingerprint:
+                raise ValueError("The assigned references, sources, build or encoder changed.")
             history = self.trials()
             frozen = [t for t in history if t["kind"] == "test"]
             for attempt in frozen:
@@ -390,7 +587,9 @@ class StudentLab:
                     raise ValueError("The pair has already frozen its final candidate.")
                 with self.db() as db:
                     if db.execute("select 1 from calls where trial=? and role='test'", (attempt["id"],)).fetchone():
-                        raise ValueError("The frozen candidate has already dispatched a test call.")
+                        raise ValueError(
+                            "The frozen candidate has already dispatched a test call. Contact the instructor."
+                        )
             complete = [t for t in history if t["task"] == task and t["status"] == "complete"]
             prior = next((t for t in complete if t["id"] == parent), None)
             if not complete and self.limits["test"] < self.split_size(task) * 4:
@@ -405,12 +604,21 @@ class StudentLab:
                 raise ValueError("Record a hypothesis before launching the intervention.")
             if freeze and (not prior or arch != prior["architecture"]):
                 raise ValueError("Freeze the selected parent's architecture.")
+            if self.j7 and method == "evaluate":
+                targets, trace, feedback, selection = [], "off", "never", "never"
+                batch, candidates, sampling = 1, 1, "sequential"
+            if self.j7 and freeze and method != "evaluate":
+                raise ValueError("Submit a saved harness without further optimization.")
             if method == "OptoPrimeV2" and trace != "native":
                 raise ValueError("OptoPrimeV2 requires the native Trace graph.")
             if trace not in TRACES or sampling not in BATCHES:
                 raise ValueError("Unsupported trace or batch policy")
             fp = feedback if isinstance(feedback, FeedbackPolicy) else FeedbackPolicy(feedback)
             sp = selection if isinstance(selection, SelectionPolicy) else SelectionPolicy(selection)
+            if self.j7 and sp.mode == "final":
+                raise ValueError("Use each_step for single-step trials. Submit the final parent separately.")
+            if self.j7 and sp.mode != "never" and sp.top_k < 2:
+                raise ValueError("Human selection requires a shortlist of at least two.")
             if (fp.mode != "never" or sp.mode != "never") and gate is None:
                 raise ValueError("Connect a reviewer for the selected human policy.")
             cost = self.estimate(task, arch, method, batch, candidates)
@@ -419,7 +627,41 @@ class StudentLab:
             params = [p for p in model.parameters() if p.trainable]
             state = {**param_values(params), "memory": ""}
             restored = {}
-            if prior:
+            harness_base = None
+            transferred = False
+            if self.j7:
+                if objective is None:
+                    objective = prior["objective"] if prior else bundle["optimizer_kwargs"]["objective"]
+                if not isinstance(objective, str) or not objective.strip() or len(objective.encode()) > 4096:
+                    raise ValueError("Use a nonempty optimizer objective up to 4096 bytes.")
+                if (
+                    prior
+                    and prior["architecture"] != arch
+                    and not transfer
+                    and (prior["id"] != complete[0]["id"] or method != "evaluate" or freeze)
+                ):
+                    raise ValueError("Evaluate each clean architecture from S₀ or use memory transfer.")
+                if arch == "harness":
+                    h0 = next((r for r in complete if r.get("harness_base") == r["id"]), None)
+                    if transfer:
+                        if not h0:
+                            raise ValueError("Measure the clean harness from S₀ before transfer.")
+                        state = {**h0["state"], "memory": prior["state"]["memory"]}
+                        restored = {"memory": "memory"}
+                        transferred = True
+                    elif prior["id"] == complete[0]["id"] and method == "evaluate":
+                        harness_base = h0["id"] if h0 else len(history) + 1
+                    else:
+                        transferred = prior["transferred"]
+                    if transferred:
+                        harness_base = h0["id"]
+                        if targets is None:
+                            targets = [name for name in state if name != "memory"]
+                        if "memory" in targets:
+                            raise ValueError("Transferred memory is frozen during harness optimization.")
+            elif objective is not None:
+                raise ValueError("Editable optimizer objectives require a J7 workshop.")
+            if prior and not transfer and (not self.j7 or prior["architecture"] == arch):
                 previous = prior["state"]
                 solver_names = ("system_prompt", "solver_prompt", "writer_prompt")
                 for name, initial in state.items():
@@ -432,20 +674,21 @@ class StudentLab:
             if any(_encode(t["state"]) != _encode(state) for t in frozen):
                 raise ValueError("The frozen candidate cannot be changed during recovery.")
             targets = list(state) if targets is None else targets
+            if len(set(targets)) != len(targets):
+                raise ValueError("Select each trainable target only once.")
             if method == "OptoPrimeV2" and "memory" in targets:
                 raise ValueError("Select agent nodes for OptoPrimeV2; use feedback search to train memory.")
             if set(targets) - state.keys() or (method != "evaluate" and not targets):
                 raise ValueError("Select trainable targets belonging to this architecture.")
             reference = None
             if freeze:
+                plan = self.final_plan(task, parent)
+                if confirmation is not None and confirmation != plan:
+                    raise ValueError("Confirm the saved parent again. The workshop changed.")
                 with self.db() as db:
                     cached = db.execute("select data from reference where task=?", (task,)).fetchone()
                 reference = json.loads(cached[0]) if cached else None
-                identical = arch == complete[0]["architecture"] and state == complete[0]["state"]
-                cost = {
-                    "test": len(bundle["test_dataset"]["inputs"])
-                    * ((0 if reference is not None else 1) + (0 if identical else CALLS[arch]))
-                }
+                cost = {"test": plan["calls"]}
             balance = self.balance()
             if any(n > balance[r]["remaining"] for r, n in cost.items()):
                 raise BudgetExceeded(f"Maximum {cost} exceeds remaining calls {balance}")
@@ -469,12 +712,32 @@ class StudentLab:
                 "status": "started",
                 "state": state,
             }
+            if self.j7:
+                # Only training steps from the same phase contribute to HITL timing.
+                inherit = prior and not transfer and prior["architecture"] == arch
+                row.update(
+                    objective=objective,
+                    harness_base=harness_base,
+                    transferred=transferred,
+                    transfer=transfer,
+                    decisions={},
+                    duplicate_proposals=0,
+                    steps=prior["steps"] if inherit else 0,
+                    cursor=prior["cursor"] if inherit else (2 if transfer else 0),
+                )
+                if method != "evaluate":
+                    row["schedule"] = self.training_plan(task, parent, batch, sampling)
+            if freeze:
+                row["baseline_id"] = plan["baseline_id"]
             with self.db() as db:
                 db.execute("insert into trials values (?,?)", (row["id"], _encode(row)))
             try:
                 self._execute(row, bundle, complete, fp, sp, gate, reference)
                 row["status"] = "complete"
             except BaseException as exc:
+                if freeze:
+                    row.pop("baseline", None)
+                    row.pop("scores", None)
                 row.update(status="failed", error=type(exc).__name__)
                 raise
             finally:
@@ -504,10 +767,16 @@ class StudentLab:
         ancestor = row["parent"]
         while ancestor is not None:
             previous = by_id[ancestor]
-            ancestry.append(previous["score"])
+            if self.j7:
+                if previous["transfer"] or previous["architecture"] != row["architecture"]:
+                    break
+                if previous["method"] != "evaluate":
+                    ancestry.append(previous["candidate_scores"][previous["chosen"]])
+            else:
+                ancestry.append(previous["score"])
             ancestor = previous["parent"]
         ancestry.reverse()
-        step = len(ancestry)
+        step = len(ancestry) + int(self.j7)
         outputs = []
 
         def evaluate(b: dict, values: dict, split: str, indices: list[int], trace: str = "off") -> list[dict]:
@@ -515,6 +784,7 @@ class StudentLab:
             model, guide = b["param"], b["guide"]
             set_param_values(model.parameters(), values)
             calls = 0
+            generations = []
 
             def agent(messages: list[dict]) -> Any:
                 """Attach the candidate's retained memory before metered generation."""
@@ -523,7 +793,17 @@ class StudentLab:
                 if values["memory"]:
                     messages = [dict(m) for m in messages]
                     messages[0]["content"] += "\nRetained memory:\n" + values["memory"]
-                return self._call(row["id"], role, messages)
+                reply = self._call(row["id"], role, messages)
+                if self.j7:
+                    name = ("planner", "solver", "reviewer")[calls - 1] if len(values) > 2 else "single_llm"
+                    generations.append(
+                        {
+                            "role": name,
+                            "read": bool(values["memory"]),
+                            "finish": getattr(reply.choices[0], "finish_reason", None),
+                        }
+                    )
+                return reply
 
             model.llm = agent
             ds = b[split + "_dataset"]
@@ -531,6 +811,7 @@ class StudentLab:
             for i in indices:
                 x, info = ds["inputs"][i], ds["infos"][i]
                 calls = 0
+                generations = []
                 output, graph = _forward(model, x, trace)
                 if split == "train" and row["method"] == "OptoPrimeV2" and len(outputs) < row["batch"]:
                     outputs.append(output)
@@ -546,29 +827,41 @@ class StudentLab:
                 }
                 if split == "train":
                     item.update(feedback=str(fb), graph=graph)
+                    if self.j7:
+                        item["output"] = output.data["outputs"][0]["candidate_answer"]
+                if self.j7:
+                    item.update(
+                        generations=generations,
+                        memory_reads=sum(g["read"] for g in generations),
+                        truncated=any(g["finish"] == "length" for g in generations),
+                    )
                 results.append(item)
             return results
 
         if test:
             indices = list(range(len(bundle["test_dataset"]["inputs"])))
-            baseline = history[0]
+            baseline = by_id[row["baseline_id"]]
             row["baseline"] = (
                 reference
                 if reference is not None
-                else evaluate(self.bundle(row["task"], test=True), baseline["state"], "test", indices)
+                else evaluate(
+                    self.bundle(row["task"], baseline["architecture"], test=True),
+                    baseline["state"],
+                    "test",
+                    indices,
+                )
             )
             identical = row["architecture"] == baseline["architecture"] and state == baseline["state"]
             row["scores"] = row["baseline"] if identical else evaluate(bundle, state, "test", indices)
         else:
             if row["method"] != "evaluate":
                 size = len(bundle["train_dataset"]["inputs"])
-                rng = random.Random(row["parent"])
-                ids = list(range(size))
-                if row["sampling"] == "shuffle":
-                    rng.shuffle(ids)
-                elif row["sampling"] == "with replacement":
-                    ids = rng.choices(ids, k=row["batch"])
-                ids = ids[: row["batch"]]
+                if self.j7:
+                    ids = row["schedule"]["indices"]
+                    row["cursor"] += len(ids)
+                    row["steps"] += 1
+                else:
+                    ids = _batch_indices(size, row["batch"], row["sampling"], row["parent"], 0)
                 samples = evaluate(bundle, state, "train", ids, row["trace"])
                 observation = [
                     {
@@ -581,14 +874,25 @@ class StudentLab:
                 proposal = {
                     "targets": {k: state[k] for k in row["targets"]},
                     "observations": observation,
-                    "hypothesis": row["hypothesis"],
                 }
+                if self.j7:
+                    proposal["objective"] = row["objective"]
+                else:
+                    proposal["hypothesis"] = row["hypothesis"]
                 scores = [mean(s["score"] for s in samples)]
                 pool = [state]
                 if fp.should_ask(step - 1, ancestry, scores[0]):
-                    answer, decision = gate.request("feedback", proposal.copy(), step=step, default="")
+                    answer, decision = gate.request(
+                        "feedback",
+                        proposal.copy(),
+                        step=step,
+                        default="",
+                        meta={"policy": fp.mode, "trial": row["id"], "parent": row["parent"]},
+                    )
                     proposal["human_feedback"] = answer
                     row["human_feedback"] = {"answer": answer, "source": decision.source}
+                    if self.j7:
+                        row["decisions"]["feedback"] = _receipt(decision)
                 row["training"] = [samples]
                 context = {"role": "user", "content": _encode(proposal)}
                 opt = None
@@ -603,24 +907,36 @@ class StudentLab:
                     parameters = [
                         p for p in bundle["param"].parameters() if str(p.name).split(":", 1)[0] in row["targets"]
                     ]
-                    opt = OptoPrimeV2(parameters, llm=optimizer_client, log=False)
+                    kwargs = {"objective": row["objective"]} if self.j7 else {}
+                    opt = OptoPrimeV2(parameters, llm=optimizer_client, log=False, **kwargs)
                     opt.zero_feedback()
                     opt.backward(batchify(*outputs), _encode(proposal))
                 for _ in range(row["candidates"]):
                     if opt is None:
+                        instruction = (
+                            "Propose an improved assignment of the supplied targets. "
+                            "Return only a JSON object with target names and values of their original types."
+                        )
+                        if self.j7:
+                            example = {name: "A reusable writing rule." for name in row["targets"]}
+                            instruction += (
+                                " The response must have the top-level keys of the targets object. "
+                                f"For example, {_encode(example)}. Never wrap it in a targets object."
+                            )
                         reply = self._call(
                             row["id"],
                             "optimizer",
                             [
-                                {
-                                    "role": "system",
-                                    "content": "Propose an improved assignment of the supplied targets. "
-                                    "Return only a JSON object with target names and values of their original types.",
-                                },
+                                {"role": "system", "content": instruction},
                                 context,
                             ],
                         )
-                        changes = json.loads(reply.choices[0].message.content)
+                        try:
+                            changes = json.loads(
+                                reply.choices[0].message.content, object_pairs_hook=_unique_targets
+                            )
+                        except (TypeError, ValueError, IndexError, AttributeError) as exc:
+                            raise ValueError("Invalid optimizer target JSON. Check the selected model.") from exc
                     else:
                         set_param_values(bundle["param"].parameters(), state)
                         update = opt.propose()
@@ -634,7 +950,12 @@ class StudentLab:
                         raise ValueError("The optimizer returned invalid target names or types.")
                     if "top_k" in changes and not 1 <= changes["top_k"] <= 5:
                         raise ValueError("top_k must be between 1 and 5.")
+                    if self.j7 and any(len(_encode(v).encode()) > TARGET_BYTES for v in changes.values()):
+                        raise ValueError(f"Each target must fit in {TARGET_BYTES} serialized bytes.")
                     candidate = {**state, **changes}
+                    if self.j7 and candidate in pool:
+                        row["duplicate_proposals"] += 1
+                        continue
                     result = (
                         row["training"][pool.index(candidate)]
                         if candidate in pool
@@ -643,7 +964,27 @@ class StudentLab:
                     pool.append(candidate)
                     scores.append(mean(s["score"] for s in result))
                     row["training"].append(result)
-                chosen, decision = choose_candidate(gate, sp, pool, scores, step=step, is_final=True)
+
+                def describe(candidate: dict) -> dict:
+                    """Show reviewers the changed fields and training evidence only."""
+                    if not self.j7:
+                        return candidate
+                    return {
+                        "trial": row["id"],
+                        "parent": row["parent"],
+                        "state": candidate,
+                        "changed": [k for k in candidate if candidate[k] != pool[0][k]],
+                        "training": [
+                            {k: s[k] for k in ("case", "output", "calls", "score", "truncated")}
+                            for s in row["training"][pool.index(candidate)]
+                        ],
+                    }
+
+                chosen, decision = choose_candidate(
+                    gate, sp, pool, scores, step=step, is_final=True, describe=describe
+                )
+                if self.j7 and decision:
+                    row["decisions"]["selection"] = _receipt(decision)
                 row.update(
                     chosen=chosen,
                     candidate_scores=scores,
@@ -662,20 +1003,27 @@ class StudentLab:
                     bundle, state, "validate", list(range(len(bundle["validate_dataset"]["inputs"])))
                 )
         row["score"] = mean(s["score"] for s in row["scores"])
+        if self.j7 and row["parent"]:
+            ref = row["baseline_id"] if test else row["harness_base"] if row["transfer"] else row["parent"]
+            original = by_id[ref]
+            row["changed"] = [k for k in state if state[k] != original["state"].get(k)]
+            paired = compare_cases(row["baseline"] if test else original["scores"], row["scores"])
+            row["comparison"] = {"reference": ref, **paired}
 
     def seed_pair(self, directory: Path) -> Path:
         """Provision an unused pair DB from an instructor's baseline-only validation and test run."""
         with self.lock:
             trials = self.trials()
+            bases, final = trials[:-1], trials[-1] if trials else {}
             if (
-                len(trials) != 2
-                or trials[0]["kind"] != "trial"
-                or trials[1]["kind"] != "test"
-                or trials[1]["parent"] != trials[0]["id"]
+                not bases
+                or final["kind"] != "test"
+                or final["parent"] != final.get("baseline_id", bases[0]["id"])
                 or any(t["status"] != "complete" for t in trials)
+                or any(t["kind"] != "trial" or t["method"] != "evaluate" or t.get("transfer") for t in bases)
+                or (not self.j7 and len(bases) != 1)
             ):
                 raise ValueError("Prepare only the common baseline, then freeze it before seeding pairs.")
-            base, final = trials
             directory = Path(directory)
             directory.mkdir(parents=True, exist_ok=True)
             path = directory / "workshop.sqlite"
@@ -689,8 +1037,8 @@ class StudentLab:
                     dst.execute(
                         "insert into config values (1,?)", src.execute("select value from config").fetchone()
                     )
-                    dst.execute("insert into trials values (?,?)", (base["id"], _encode(base)))
-                    dst.execute("insert into reference values (?,?)", (base["task"], _encode(final["baseline"])))
+                    dst.executemany("insert into trials values (?,?)", [(r["id"], _encode(r)) for r in bases])
+                    dst.execute("insert into reference values (?,?)", (final["task"], _encode(final["baseline"])))
                     dst.executemany(
                         "insert into calls values (?,?,?,?)",
                         src.execute(
@@ -707,6 +1055,7 @@ class StudentLab:
         with self.lock:
             rows = [{**t, "optimizer_requests": self.requests(t["id"])} for t in self.trials()]
             with self.db() as db:
+                inherited = dict(db.execute("select role,count(*) from calls where trial=0 group by role"))
                 for row in rows:
                     row["provider_usage"] = [
                         {"role": role, "usage": json.loads(usage) if usage else None}
@@ -721,6 +1070,10 @@ class StudentLab:
                 json.dumps(
                     {
                         "mode": self.mode,
+                        "protocol": "j7-v1" if self.j7 else "standard",
+                        "revision": self.revision,
+                        "fingerprint": getattr(self, "fingerprint", None),
+                        "inherited_calls": inherited,
                         "models": self.models,
                         "call_penalty": self.call_penalty,
                         "dataset_sha256": self.csv_digest,
