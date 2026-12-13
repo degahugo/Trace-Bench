@@ -34,7 +34,7 @@ See the root [README](../README.md) for full install options.
 | [Adding a Task](adding-task.md) | How to contribute a new benchmark task |
 | [Adding a Trainer](adding-trainer.md) | How trainers are discovered and registered |
 | [Adding a Benchmark](adding-benchmark.md) | How to integrate an external benchmark suite |
-| [UI Guide](ui-guide.md) | Gradio UI tabs, workflows, and screenshots |
+| [UI Guide](ui-guide.md) | Launching experiments, selecting targets, reviewing candidates and comparing runs |
 | [MLflow Integration](mlflow.md) | Enabling MLflow, what is logged |
 | [Task Inventory](task-inventory.md) | All available tasks by suite (LLM4AD, VeriBench, examples, internal) |
 | [Config Reference](config-reference.md) | YAML schema, matrix expansion, resume modes, output artifacts |
