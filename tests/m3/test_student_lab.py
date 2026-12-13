@@ -462,6 +462,26 @@ def test_j7_revision_and_final_outage(tmp_path: Path) -> None:
     assert "do not export" not in again.export().read_text()
 
 
+def test_workshop_profile_isolated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep arbitrary registered tabs, launchers and other pairs' runs out of the workshop."""
+    pytest.importorskip("gradio")
+    from trace_bench.ui import app
+    from trace_bench.ui.student_tab import student_ui
+
+    lab = StudentLab(tmp_path / "pair", j7=True, dea_csv=_documents(tmp_path))
+    monkeypatch.setattr(app, "_resolve_extra_tabs", lambda *_: pytest.fail("No plugin discovery in J7"))
+    for demo in (app.build_ui(workshop=lab), student_ui(lab)):
+        components = demo.config["components"]
+        tabs = [c["props"]["label"] for c in components if c["type"] == "tabitem"]
+        assert tabs == ["Trial", "Human review", "Trial history and optimizer graphs"]
+        assert [c["props"]["value"] for c in components if c["type"] == "button"
+                and str(c["props"].get("value", "")).startswith("Compare ")] == ["Compare documents"]
+        assert not any(c["props"].get("label") in ("runs_dir", "Config editor") for c in components)
+    for options in ({"review_gate": HumanGate()}, {"session_setup": {}}, {"extra_tabs": [("Unsafe", print)]}):
+        with pytest.raises(ValueError, match="workshop"):
+            app.build_ui(workshop=lab, **options)
+
+
 def test_j7_ui_and_comparison(tmp_path: Path) -> None:
     """Use case IDs for deltas, preserve a non-winning branch and pass a string to Gradio."""
     pytest.importorskip("gradio")
@@ -482,7 +502,11 @@ def test_j7_ui_and_comparison(tmp_path: Path) -> None:
     confirmation = handlers["confirm_parent"](CUSTOM, 3, True)
     new = _change(lab, 1)
     assert "doc2" in handlers["preview"](CUSTOM, "single_llm", "feedback search", 1, 1, new["id"], "sequential")
-    assert len(handlers["paired"](new["id"], 1)[1]) == 3
+    comparison = handlers["paired"](new["id"], 1)
+    assert comparison.count('class="tb-axis"') == 3
+    assert all(name in comparison for name in ("Document", "Quality Δ", "Calls Δ", "doc4", "doc5", "doc6"))
+    with pytest.raises(ValueError, match="different"):
+        handlers["paired"](new["id"], new["id"])
     with pytest.raises(Exception, match="confirm|Confirm"):
         handlers["freeze"](CUSTOM, 3, True, confirmation)
     assert lab.balance()["test"]["used"] == 0
@@ -494,8 +518,12 @@ def test_j7_ui_and_comparison(tmp_path: Path) -> None:
     )
     sealed = lab.run(CUSTOM, "harness", parent=3, freeze=True)
     assert sealed["actual"] == {"test": 9}
+    balance = lab.balance()
+    recorded = handlers["paired"](sealed["id"], 0)
+    assert f"#{sealed['id']} vs #3" in recorded and "doc7" in recorded and "doc4" not in recorded
     with pytest.raises(ValueError, match="validation"):
         handlers["paired"](sealed["id"], 1)
+    assert lab.balance() == balance
 
 
 def test_j7_full_budget(tmp_path: Path) -> None:
@@ -539,7 +567,8 @@ def test_j7_case_comparison() -> None:
     comparison = compare_cases(before, after)
     assert comparison["gain"] == pytest.approx(0.06)
     assert (comparison["wins"], comparison["losses"]) == (1, 1)
-    for invalid in [after[:1], after[:1] * 2, []]:
+    assert comparison["cases"][0]["case"] == "b" and comparison["cases"][0]["gain"] < 0
+    for invalid in [after[:1], after[:1] * 2, [], [after[0], {**after[1], "score": float("nan")}]]:
         with pytest.raises(ValueError, match="cases"):
             compare_cases(before, invalid)
 
@@ -708,6 +737,11 @@ def test_j7_real_optimization(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
     assert gains, "No distinct training improvement"
     best = max(gains, key=lambda row: row["score"])
     assert best["score"] > base["score"] and "validation_from" not in best
+    from trace_bench.ui.compare import case_table
+
+    assert best["comparison"]["gain"] == pytest.approx(best["score"] - base["score"])
+    html = case_table(TASK, best["comparison"], "Validation")
+    assert "Document" in html and f"{best['comparison']['gain']:+.5g}" in html
     moved = lab.run(TASK, "harness", parent=best["id"], transfer=True, hypothesis="Check portability.")
     assert moved["changed"] == ["memory"]
     print("Harness validation", h0["score"], moved["score"])
@@ -725,4 +759,5 @@ def test_j7_real_optimization(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
     winner = max((h0, moved, tuned), key=lambda row: row["score"])
     final = lab.run(TASK, "harness", parent=winner["id"], freeze=True)
     assert final["baseline_id"] == h0["id"] and final["actual"] == final["maximum"]
+    assert f"{final['comparison']['gain']:+.5g}" in case_table(TASK, final["comparison"], "Test")
     print("Test", final["comparison"], "debits", lab.balance())

@@ -10,6 +10,7 @@ import pytest
 
 from trace_bench import runner
 from trace_bench.external_run import ExternalRunWriter
+from trace_bench.stats import paired_evaluations
 from trace_bench.ui.compare import paired_jobs, pareto_rows
 
 
@@ -43,6 +44,34 @@ def test_35_digest_tracks_exact_input_and_reference(tmp_path: Path) -> None:
     assert len(set(ids)) == 4
 
 
+def test_case_rows_share_the_statistical_sample() -> None:
+    """Keep row identities through reordering, missing scores, ties and a hidden regression."""
+    a = {"dataset": "val", "example_ids": list("abcde"), "per_example": [0, None, 1, 0.5, 0]}
+    b = {"dataset": "val", "example_ids": list("edcba"), "per_example": [float("inf"), 0.5, 0.75, 1, 1]}
+    original = paired_evaluations(a, b)
+    assert "cases" not in original
+    result = paired_evaluations(a, b, include_cases=True)
+    rows = result.pop("cases")
+    assert result == original and result["n_dropped"] == 2
+    assert {r["case"]: r["gain"] for r in rows} == {"a": 1, "c": -0.25, "d": 0}
+    assert (result["wins"], result["losses"], result["ties"]) == (1, 1, 1)
+    assert result["mean_diff"] == sum(r["gain"] for r in rows) / len(rows) == 0.25
+    quick = paired_evaluations(a, b, include_cases=True, descriptive_only=True)
+    assert quick["cases"] == rows and quick["mean_diff"] == result["mean_diff"]
+    assert quick.get("p_sign") is None and quick.get("ci_low") is None
+
+
+def test_finite_score_pairs_require_a_finite_gain() -> None:
+    """Unrepresentable changes must not turn a bar width or a summary into NaN."""
+    from trace_bench.stats import paired_comparison
+
+    scores = paired_comparison([0, -1e308, 0], [1, 1e308, 10**400], case_ids=["a", "b", "c"])
+    assert scores["n_dropped"] == 2 and scores["mean_diff"] == 1
+    assert [row["case"] for row in scores["cases"]] == ["a"]
+    with pytest.raises(ValueError, match="case ID"):
+        paired_comparison([0], [1], case_ids=[])
+
+
 @pytest.mark.parametrize(
     "change",
     [
@@ -65,6 +94,10 @@ def test_35_equal_lengths_are_insufficient(tmp_path: Path, change: dict[str, Any
     write_job(tmp_path, "b", b)
     result = paired_jobs(tmp_path, "a", "b")
     assert "error" in result and "p_sign" not in result
+    from trace_bench.ui.compare import initial_vs_final
+
+    chart = initial_vs_final({"task_id": "hf:bbeh"}, {"val_initial": a, "val_final": b, "test": a})
+    assert "unavailable" in chart and "<table" not in chart
     assert "val_final_vs_initial" not in runner._evaluation_record(a, b, None, {})
 
 
@@ -104,6 +137,11 @@ def test_35_external_legacy_and_explicit_ids(tmp_path: Path) -> None:
     root = tmp_path / "external"
     legacy = paired_jobs(root, *ids[:2])
     assert legacy["ties"] == 2 and legacy["warning"] and not legacy["identity_verified"]
+    from trace_bench.ui.compare import case_table
+
+    details = paired_jobs(root, *ids[:2], include_cases=True)
+    html = case_table("task", details, "B − A")
+    assert "position only" in html and "Position" in html and "Example ID" not in html
     assert paired_jobs(root, *ids[2:])["ties"] == 2
     assert "error" in paired_jobs(root, ids[0], ids[2])
 

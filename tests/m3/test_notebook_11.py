@@ -54,6 +54,7 @@ def test_j7_contract(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     cells = json.loads(NOTEBOOK.read_text())["cells"]
     source = ["".join(c["source"]) for c in cells]
     assert "J7" in source[0] and "§11" in source[0]
+    assert "build_ui(workshop=workshop)" in source[38] and "student_ui(" not in source[38]
     assert "360" in source[35] and "295" in source[35] and "H₀" in source[35]
     with ZipFile(REPO_ROOT / "docs" / "devoir-2-j7.pptx") as deck:
         for i in (1, 2):

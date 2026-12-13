@@ -249,6 +249,14 @@ def test_local_optimization(pathway: str, case: str, tmp_path: Path, monkeypatch
     if task.startswith(("hf:", "dea:")):
         assert row["evaluation_split"] == "validate_dataset" and math.isfinite(float(row["score_test"]))
     metadata = json.loads((job / "job_meta.json").read_text())
+    chart = compare.initial_vs_final(metadata, evaluation)
+    if "val_final_vs_initial" in evaluation or case in {"bins", "bbeh", "rag", "dea", "numeric"}:
+        paired = evaluation["val_final_vs_initial"]
+        assert chart.count('class="tb-axis"') == paired["n"] > 0
+        assert f"mean gain {paired['mean_diff']:+.5g}" in chart
+        assert paired["mean_diff"] == pytest.approx(float(row["score_val_final"]) - float(row["score_val_initial"]))
+    else:
+        assert "unavailable" in chart
     assert metadata["raw_params"]["trainable_params"] == targets
     assert len(metadata["trainable_selection"]["trainable"]) == len(targets)
     assert any(changed), f"{case} generated no changed parameter"

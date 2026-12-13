@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -77,9 +78,75 @@ def test_external_run_is_comparable(tmp_path):
     assert res["wins"] == 1 and res["losses"] == 0 and res["ties"] == 3
 
 
-def test_tab_builds(tmp_path):
+@pytest.mark.parametrize(("task", "unit", "plural"), [
+    ("dea:custom", "Document", "documents"),
+    ("hf:bbeh_eight/dyck_languages", "Question", "questions"),
+    ("hf:bbeh/boolean_expressions", "Question", "questions"),
+    ("hf:bbeh_horizon/boardgame_qa", "Question", "questions"),
+    ("internal:multiobjective_bbeh", "Question", "questions"),
+    ("llm4ad:circle_packing", "Instance", "instances"),
+    ("internal:rag_research_team", "Query", "queries"),
+    ("game:demo", "Episode", "episodes"),
+    ("custom:dea:demo", "Example", "examples"),
+    ("hf:bbeh_fake", "Example", "examples"),
+    ("", "Example", "examples"),
+])
+def test_case_presentation(task: str, unit: str, plural: str) -> None:
+    """Derive the vocabulary from the task while keeping raw scores and escaping external IDs."""
+    from trace_bench.ui.compare import comparison_label, initial_vs_final
+
+    before = {"dataset": "validate_dataset", "example_ids": ["<script>", "b", "c"], "per_example": [0, 1, None]}
+    after = {**before, "example_ids": ["b", "c", "<script>"], "per_example": [0.75, 1, 1]}
+    chart = initial_vs_final({"task_id": task}, {"val_initial": before, "val_final": after,
+                                                "selection": {"chosen": "initial"}})
+    assert comparison_label(task) == f"Compare {plural}"
+    assert f"<th>{unit}</th>" in chart and "Initial → final" in chart
+    assert "&lt;script&gt;" in chart and "<script>" not in chart
+    assert "1 excluded" in chart and "+0.375" in chart and "-0.25" in chart
+    assert "1 win, 0 ties, 1 loss" in chart
+    assert chart.count('class="tb-axis"') == 2 and "Calls Δ" not in chart
+
+
+@pytest.mark.parametrize("part", [None, [], {"score": 0.7}, {"per_example": [None], "example_ids": ["x"],
+                                                               "dataset": "validation"}])
+def test_inspector_never_substitutes_test_scores(part: Any) -> None:
+    """A missing or invalid final record cannot turn held-out data into apparent progress."""
+    from trace_bench.ui.compare import initial_vs_final
+
+    test = {"per_example": [1], "example_ids": ["private"], "dataset": "validation"}
+    chart = initial_vs_final({"task_id": "dea:demo"}, {"val_initial": part, "val_final": part, "test": test})
+    assert "unavailable" in chart and "private" not in chart and "<table" not in chart
+
+
+def test_tab_builds(tmp_path: Path) -> None:
+    """Exercise comparison defaults, rendered data and reset paths through the actual Gradio callbacks."""
     pytest.importorskip("gradio")
     from trace_bench.ui import build_ui
 
+    writer = ExternalRunWriter(tmp_path, run_id="paired")
+    for task, value in [("hf:bbeh", 0), ("dea:demo", 1), ("hf:bbeh", 1)]:
+        part = {"dataset": "validation", "example_ids": ["a"], "per_example": [value]}
+        writer.add_job(task_id=task, trainer_id=f"trainer{value}", score_val_initial=0, score_val_final=value,
+                       evaluation={"val_initial": {**part, "per_example": [0]}, "val_final": part})
+    writer.finalize()
     demo = build_ui(str(tmp_path))
     assert demo is not None
+    run = str(tmp_path / "paired")
+    handlers = {dep.fn.__name__: dep.fn for dep in demo.fns.values() if hasattr(dep.fn, "__name__")}
+    jobs = {row["task_id"] + row["trainer_id"]: row["job_id"] for row in load_job_rows(run)}
+    a, b = jobs["hf:bbehtrainer0"], jobs["hf:bbehtrainer1"]
+    other = jobs["dea:demotrainer1"]
+    defaults = handlers["_load"](run, str(tmp_path))
+    assert defaults[3].value == a and defaults[4].value == b
+    assert defaults[-3:] == ("Compare questions", "", None)
+    assert handlers["_load"]("", str(tmp_path))[-3:] == ("Compare examples", "", None)
+    assert "<th>Question</th>" in handlers["_load_job"](str(tmp_path), run, b)[-1]
+    assert handlers["_load_job"](str(tmp_path), run, "")[-1] == ""
+    chart, stats = handlers["_compare_jobs"](run, a, b, "val_final")
+    assert "<th>Question</th>" in chart and "+1" in chart and stats["wins"] == 1
+    assert "cases" not in stats
+    for args in [(run, a, other, "val_final"), (run, a, b, "test"), ("", a, b, "val_final")]:
+        error, stats = handlers["_compare_jobs"](*args)
+        assert "<table" not in error and "error" in stats
+    assert handlers["_reset_comparison"](run, other) == ("Compare documents", "", None)
+    assert handlers["_reset_comparison"]("", None) == ("Compare examples", "", None)

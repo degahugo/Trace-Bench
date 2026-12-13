@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from trace_bench.results import _num, aggregate_results, pareto_front
+from trace_bench.stats import paired_evaluations
 from trace_bench.ui.discovery import _read_csv, _read_json, run_choices
 
 __all__ = [
@@ -19,6 +20,9 @@ __all__ = [
     "numeric_columns",
     "gain_chart",
     "gain_rows",
+    "comparison_label",
+    "case_table",
+    "initial_vs_final",
     "job_choices",
     "pareto_rows",
     "paired_jobs",
@@ -82,6 +86,17 @@ def gain_rows(run: str, others: Sequence[str] = ()) -> List[Dict[str, Any]]:
     return [{**row, "run_label": str(path.relative_to(root))} for path in paths for row in load_job_rows(path)]
 
 
+def _gain_cell(delta: float, scale: float) -> str:
+    """Draw a signed value and its bar relative to the other gains in the same group."""
+    width = abs(delta) / (scale or 1) * 50
+    left = 50 if delta >= 0 else 50 - width
+    color = "#0e9486" if delta >= 0 else "#d97706"
+    return (
+        f'<td data-label="Gain"><strong>{delta:+.5g}</strong><div class="tb-axis" aria-hidden="true">'
+        f'<div style="background:{color};margin-left:{left:.3f}%;width:{width:.3f}%;height:8px"></div></div></td>'
+    )
+
+
 def gain_chart(
     rows: Sequence[Dict[str, Any]], metric: str = "score_val_final", lower_is_better: bool = False,
     task: str = "",
@@ -120,9 +135,6 @@ def gain_chart(
         "<th>Gain</th><th>Retained</th><th>Test score</th><th>Tokens</th></tr></thead><tbody>",
     ]
     for group, row, a, b, delta in sorted(pairs, key=lambda pair: str(pair[0])):
-        width = abs(delta) / (scales[group] or 1) * 50
-        left = 50 if delta >= 0 else 50 - width
-        color = "#0e9486" if delta >= 0 else "#d97706"
         task_id, split, rule = group
         name = f"{row.get('trainer_id')} · seed {row.get('seed')}"
         if row.get("run_label"):
@@ -136,8 +148,7 @@ def gain_chart(
             f"<tr><td><strong>{escape(str(task_id))}</strong><br>{escape(str(split or 'unknown split'))}</td>"
             f"<td><details><summary>{escape(name)}</summary>{escape(detail)}</details></td>"
             f'<td data-label="Initial → {target}">{a:.5g} → {b:.5g}</td>'
-            f'<td data-label="Gain"><strong>{delta:+.5g}</strong><div class="tb-axis" aria-hidden="true">'
-            f'<div style="background:{color};margin-left:{left:.3f}%;width:{width:.3f}%;height:8px"></div></div></td>'
+            f'{_gain_cell(delta, scales[group])}'
             f"<td data-label='Retained'>{escape(str(row.get('selected') or '—'))}<br>{escape(str(rule or ''))}</td>"
             f"<td data-label='Test score'>{format(test, '.5g') if test is not None else '—'}</td>"
             f"<td data-label='Tokens'>{format(tokens, ',.0f') if tokens is not None else '—'}<br>"
@@ -184,10 +195,74 @@ def pareto_rows(
     return out
 
 
-def paired_jobs(run_dir: str | Path, job_a: str, job_b: str, split: str = "val_final") -> Dict[str, Any]:
-    """Compare B against A on matching examples from the same task and split."""
-    from trace_bench.stats import paired_evaluations
+def _unit(task_id: str) -> tuple[str, str]:
+    """Name known evaluation units without guessing for custom benchmarks."""
+    task = str(task_id).partition("/")[0]
+    if task in {"hf:bbeh", "hf:bbeh_eight", "hf:bbeh_horizon",
+                "internal:multiobjective_bbeh", "internal:multiobjective_gsm8k"}:
+        return "Question", "questions"
+    if task == "internal:rag_research_team":
+        return "Query", "queries"
+    return {"dea": ("Document", "documents"), "llm4ad": ("Instance", "instances"),
+            "game": ("Episode", "episodes")}.get(task.partition(":")[0], ("Example", "examples"))
 
+
+def comparison_label(task_id: str) -> str:
+    """Use the same action label for a job and a workshop trial."""
+    return f"Compare {_unit(task_id)[1]}"
+
+
+def case_table(task_id: str, result: dict[str, Any], caption: str) -> str:
+    """Show every paired score, including losses, with only the available workshop diagnostics."""
+    rows = result.get("cases")
+    if not rows:
+        message = result.get("error", "no finite score pairs")
+        return f"<p>Comparison unavailable · {escape(str(message))}</p>"
+    unit = "Position" if result.get("identity_verified") is False else _unit(task_id)[0]
+    gain = result.get("mean_diff", result.get("gain"))
+    extras = [(key, name) for key, name in (("quality_gain", "Quality Δ"), ("call_change", "Calls Δ"))
+              if all(key in row for row in rows)]
+    excluded = f" · {result['n_dropped']} excluded" if result.get("n_dropped") else ""
+    counts = ", ".join(f"{result[key]} {singular if result[key] == 1 else key}"
+                       for key, singular in (("wins", "win"), ("ties", "tie"), ("losses", "loss")))
+    out = [
+        f"<p><strong>{escape(caption)}</strong> · mean gain {gain:+.5g} · {counts}{excluded}</p>",
+        f"<p>{escape(result['warning'])}</p>" if result.get("warning") else "",
+        '<div style="overflow:auto;max-height:420px"><table class="tb-gain"><thead><tr>',
+        f"<th>{unit}</th><th>Before</th><th>After</th><th>Gain</th>",
+        "".join(f"<th>{name}</th>" for _, name in extras),
+        "</tr></thead><tbody>",
+    ]
+    scale = max(abs(row["gain"]) for row in rows)
+    for i, row in enumerate(rows, 1):
+        label = escape(str(row["case"]))
+        if len(label) > 24:
+            label = f"<details><summary>#{i} · {label[:12]}…</summary>{label}</details>"
+        out.append(f'<tr><td data-label="{unit}">{label}</td>'
+                   f'<td data-label="Before">{row["before"]:.6g}</td>'
+                   f'<td data-label="After">{row["after"]:.6g}</td>'
+                   f'{_gain_cell(row["gain"], scale)}')
+        out.extend(f'<td data-label="{name}">{row[key]:+.5g}</td>' for key, name in extras)
+        out.append("</tr>")
+    return "".join(out) + "</tbody></table></div>"
+
+
+def initial_vs_final(meta: dict[str, Any], record: dict[str, Any]) -> str:
+    """Compare the two evaluated states without rerunning inference or reading held-out scores."""
+    a, b = record.get("val_initial"), record.get("val_final")
+    if not isinstance(a, dict) or not isinstance(b, dict):
+        return "<p>Comparison unavailable · missing initial or final scores.</p>"
+    try:
+        result = paired_evaluations(a, b, external=meta.get("source") == "external",
+                                    include_cases=True, descriptive_only=True)
+    except (ValueError, ArithmeticError) as exc:
+        result = {"error": str(exc)}
+    return case_table(meta.get("task_id", ""), result, f"Initial → final · {a.get('dataset') or 'evaluation'}")
+
+
+def paired_jobs(run_dir: str | Path, job_a: str, job_b: str, split: str = "val_final", *,
+                include_cases: bool = False) -> Dict[str, Any]:
+    """Compare B against A on matching examples from the same task and split."""
     if job_a == job_b or split not in {"val_initial", "val_final", "test"}:
         return {"error": "Select two different jobs and an evaluation split."}
     run = Path(run_dir)
@@ -201,9 +276,9 @@ def paired_jobs(run_dir: str | Path, job_a: str, job_b: str, split: str = "val_f
     if not all(isinstance(rec, dict) and isinstance(rec.get(split), dict) for rec in records):
         return {"error": f"no per-example scores for split {split!r}"}
     try:
-        res = paired_evaluations(records[0][split], records[1][split],
+        res = paired_evaluations(records[0][split], records[1][split], include_cases=include_cases,
                                  external=meta_a.get("source") == meta_b.get("source") == "external")
-    except ValueError as exc:
+    except (ValueError, ArithmeticError) as exc:
         return {"error": str(exc)}
     res.update({"job_a": job_a, "job_b": job_b, "split": split, "task_id": meta_a.get("task_id")})
     return res
@@ -264,13 +339,29 @@ def build_compare_tab(gr: Any, ctx: Any, run_sel: Any = None, demo: Any = None, 
         pareto_btn = gr.Button("Compute Pareto front")
         pareto = gr.Dataframe(label="Front by task, split and settings. Missing objectives are off the front.",
                               interactive=False)
-    with gr.Accordion("Paired comparison on matching examples", open=False):
+    with gr.Accordion("Compare examples across jobs", open=False):
+        gr.Markdown("Choose two jobs on the same task. For initial → final within one job, use **Job Inspector**.")
         with gr.Row():
             job_a = gr.Dropdown(choices=[], label="Job A (baseline)")
             job_b = gr.Dropdown(choices=[], label="Job B")
             split = gr.Dropdown(choices=["val_final", "val_initial", "test"], value="val_final", label="Split")
-        paired_btn = gr.Button("Compare B − A")
-        paired = gr.JSON(label="Paired comparison")
+        paired_btn = gr.Button(comparison_label(""))
+        cases = gr.HTML()
+        with gr.Accordion("Paired statistics", open=False):
+            paired = gr.JSON(label="Paired comparison")
+
+    def _reset_comparison(run: str, job: str | None) -> tuple[str, str, None]:
+        """Invalidate both outputs immediately when the user changes a comparison input."""
+        meta = _read_json(Path(run) / "jobs" / job / "job_meta.json") if run and job else {}
+        return comparison_label(meta.get("task_id", "") if isinstance(meta, dict) else ""), "", None
+
+    def _compare_jobs(run: str, a: str, b: str, split_name: str) -> tuple[str, dict[str, Any]]:
+        """Keep individual examples out of the statistical JSON shown below the chart."""
+        result = (paired_jobs(run, a, b, split_name, include_cases=True) if run and a and b
+                  else {"error": "Select two jobs."})
+        chart = case_table(result.get("task_id", ""), result, f"B − A · {split_name}")
+        result.pop("cases", None)
+        return chart, result
 
     def _chart_controls(rows: List[Dict[str, Any]]) -> tuple:
         """Reset the task, direction and metric together when the comparison set changes."""
@@ -287,17 +378,21 @@ def build_compare_tab(gr: Any, ctx: Any, run_sel: Any = None, demo: Any = None, 
         rows = load_job_rows(run_dir) if run_dir else []
         cols, data = _table(aggregate_results(rows))
         num = numeric_columns(rows)
-        ids = job_choices([r for r in rows if r.get("status") == "ok"])
+        jobs = [r for r in rows if r.get("status") == "ok" and r.get("job_id")]
+        ids = job_choices(jobs)
+        first = ids[0][1] if ids else None
+        second = next((r["job_id"] for r in jobs[1:] if r.get("task_id") == jobs[0].get("task_id")), None)
         wc, wd = _table(warning_rows(run_dir)) if run_dir else ([], [])
         default = [c for c in ("score_val", "total_tokens") if c in num]
         choices = run_choices(root, run_dir)
         return ({"headers": cols, "data": data} if cols else None,
                 gr.Dropdown(choices=num, value=default, multiselect=True),
                 gr.Dropdown(choices=default, value=[c for c in default if c != "score_val"], multiselect=True),
-                gr.Dropdown(choices=ids, value=ids[0][1] if ids else None),
-                gr.Dropdown(choices=ids, value=ids[1][1] if len(ids) > 1 else None),
+                gr.Dropdown(choices=ids, value=first),
+                gr.Dropdown(choices=ids, value=second),
                 {"headers": wc, "data": wd} if wc else None,
-                gr.Dropdown(choices=choices, value=[], multiselect=True), *_chart_controls(rows), None, None)
+                gr.Dropdown(choices=choices, value=[], multiselect=True), *_chart_controls(rows), None,
+                *_reset_comparison(run_dir, first))
 
     def _pareto(run_dir: str, ms: List[str], mins: List[str]) -> Optional[Dict[str, Any]]:
         """Compute only on the current objectives."""
@@ -311,7 +406,8 @@ def build_compare_tab(gr: Any, ctx: Any, run_sel: Any = None, demo: Any = None, 
         return gain_chart(gain_rows(rd, others), selected or "score_val_final", down, task)
 
     chart_outputs = [problem, metric, lower, chart]
-    outputs = [agg, metrics, minimize, job_a, job_b, warns, extra, *chart_outputs, pareto, paired]
+    comparison_outputs = [paired_btn, cases, paired]
+    outputs = [agg, metrics, minimize, job_a, job_b, warns, extra, *chart_outputs, pareto, *comparison_outputs]
     run_sel.change(_load, inputs=[run_sel, folder], outputs=outputs)
     if demo is not None:
         demo.load(_load, inputs=[run_sel, folder], outputs=outputs)
@@ -327,7 +423,6 @@ def build_compare_tab(gr: Any, ctx: Any, run_sel: Any = None, demo: Any = None, 
                   inputs=[metrics, minimize], outputs=[minimize, pareto])
     minimize.input(lambda: None, outputs=[pareto])
     for control in (job_a, job_b, split):
-        control.input(lambda: None, outputs=[paired])
+        control.input(_reset_comparison, inputs=[run_sel, job_a], outputs=comparison_outputs)
     pareto_btn.click(_pareto, inputs=[run_sel, metrics, minimize], outputs=[pareto])
-    paired_btn.click(lambda rd, a, b, s: paired_jobs(rd, a, b, s) if rd and a and b else {"error": "Select two jobs."},
-                     inputs=[run_sel, job_a, job_b, split], outputs=[paired])
+    paired_btn.click(_compare_jobs, inputs=[run_sel, job_a, job_b, split], outputs=[cases, paired])

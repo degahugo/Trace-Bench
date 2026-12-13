@@ -95,6 +95,10 @@ including nested runs. Creating a new run writes under the shared runs directory
 ## Job Inspector
 
 The job list follows the selected run. Choose a task, trainer, seed and ID.
+The first table compares **initial → final** on matching examples from the
+displayed split. The bars show signed score changes, including regressions.
+Expand a shortened ID to see the full identifier. A job can keep the initial
+state even when the table shows a change.
 Review the evaluation split, example counts, selection rule, scores, token
 scope and warnings. For PrioritySearch the panel also shows recent candidate
 validation lines when present in the log tail. A completed step can produce no
@@ -122,7 +126,11 @@ and non-finite pairs are excluded from gains and counted.
 
 - **Spread over seeds** reports final changes and score uncertainty by configuration.
 - **Pareto fronts** compare the selected objectives within a task, split and evaluation settings. Mark the costs to minimize. Different token accounting scopes stay separate when tokens are an objective.
-- **Paired comparison** compares B against A on matching examples. For external data lacking example IDs, check the identity warning before interpreting a positional comparison.
+- **Compare examples across jobs** shows B minus A for the same task and split.
+  The button names the unit, such as documents for DEA, instances for LLM4AD,
+  questions for BBEH or queries for RAG. Other tasks default to examples.
+  Expand **Paired statistics** for uncertainty estimates. Only legacy external
+  jobs without IDs on both sides can be paired by position. The table flags this.
 
 ## Where to find live logs (filesystem)
 
@@ -207,7 +215,9 @@ demo.launch(share=False, prevent_thread_lock=True)
 Additional plugins can still use `register_ui_tab` or `extra_tabs`. A builder
 with the same title replaces that tab. Supply both builders when replacing
 the setup and review workflow. Disabling plugin discovery keeps all six
-built-in tabs. The student workshop owns its separate gate and budget.
+built-in tabs. Notebook 11 uses `build_ui(workshop=workshop)` to show only
+Trial, Human review and Trial history. It shares the comparison table and
+review controls while keeping the pair's gate, quotas and frozen test separate.
 
 The tabs need Gradio >= 5.23 to launch (5.20 fails on the API schema of JSON
 components). Behind an HTTP proxy, add `127.0.0.1,localhost` to `NO_PROXY`.

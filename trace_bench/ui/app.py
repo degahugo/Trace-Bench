@@ -5,7 +5,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from threading import RLock
-from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
 import inspect
 import json
 import os
@@ -27,6 +27,9 @@ from trace_bench.ui.discovery import (
     load_run_summary,
     run_choices,
 )
+
+if TYPE_CHECKING:
+    from trace_bench.student_lab import StudentLab
 
 
 # ---------------------------------------------------------------------------
@@ -834,7 +837,7 @@ def _resume_run(
 
 
 def build_ui(
-    runs_dir: str,
+    runs_dir: str = "runs",
     tasks_root: Optional[str] = None,
     extra_tabs: Optional[Sequence[Tuple[str, TabBuilder]]] = None,
     include_registered_tabs: bool = True,
@@ -842,7 +845,8 @@ def build_ui(
     session_setup: Optional[Dict[str, Any]] = None,
     review_gate: Any = None,
     poll_seconds: float = 2.0,
-):
+    workshop: StudentLab | None = None,
+) -> Any:
     """Build the Gradio Blocks app without launching it.
 
     Returns ``None`` when Gradio is not installed. ``extra_tabs`` is a list of
@@ -850,10 +854,53 @@ def build_ui(
     registered with :func:`register_ui_tab` and the ``trace_bench.ui_tabs``
     entry points (set ``include_registered_tabs=False`` to ignore those).
     Pass ``session_setup`` and ``review_gate`` together for a notebook-owned session.
+    Pass ``workshop`` alone to expose only a pair's metered trials, review and history.
     """
+    if workshop is not None:
+        if extra_tabs or session_setup is not None or review_gate is not None:
+            raise ValueError("A workshop owns its tabs, session and review gate.")
+        if "matplotlib.pyplot" not in sys.modules:
+            import matplotlib
+
+            matplotlib.use("Agg")  # Avoid initializing a GUI backend on a polling thread.
     gr = _import_gradio()
     if gr is None:
         return None
+
+    ui_css = """
+    .tb-gain {width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums;}
+    .gradio-container .tb-gain :is(td, th) {text-align: left; padding: 10px; border: 0;
+        border-bottom: 1px solid var(--border-color-primary);}
+    .tb-gain td strong {font-variant-numeric: tabular-nums;}
+    .tb-gain th {position: sticky; top: 0; background: var(--block-background); z-index: 1;}
+    .tb-gain td {font-size: .9rem; overflow-wrap: anywhere; min-width: 90px;}
+    .tb-gain td:first-child, .tb-gain td:nth-child(2) {min-width: 145px; max-width: 260px;}
+    .tb-gain summary {cursor: pointer;}
+    .tb-axis {width: 120px; background: linear-gradient(90deg, transparent 49.5%, currentColor 50%, transparent 50.5%);
+              background-color: var(--background-fill-secondary); margin-top: 5px;}
+    @media (max-width: 760px) {
+        .gradio-container .tb-gain, .tb-gain tbody {display:block;}
+        .tb-gain thead {position:absolute; width:1px; height:1px; overflow:hidden;}
+        .tb-gain tr {display:grid; grid-template-columns: repeat(2, minmax(0, 1fr));
+            border-bottom:1px solid var(--border-color-primary); padding: 8px 0;}
+        .gradio-container .tb-gain tr td {display:block; min-width:0; max-width:none; border:none; padding:4px;}
+        .tb-gain tr td:is(:nth-child(-n+2), :last-child) {grid-column:span 2;}
+        .tb-gain td[data-label]::before {content:attr(data-label); display:block; font-size: .75rem; opacity:.8;}
+    }
+    """
+
+    title = "Trace-Bench UI"
+    if workshop is not None:
+        title = "Trace-Bench student workshop"
+        ui_css += "#pair-budget {position:sticky;top:0;z-index:5;background:var(--background-fill-primary);padding:8px}"
+    else:
+        ui_css += '.gradio-container [role="tablist"] {position:sticky;top:0;z-index:20;background:var(--body-background-fill)}'
+    demo = gr.Blocks(title=title, css=ui_css)
+    if workshop is not None:
+        from trace_bench.ui.student_tab import build_workshop_tabs
+
+        build_workshop_tabs(gr, workshop, demo)
+        return demo
 
     initial_runs_dir = runs_dir or "runs"
     initial_tasks_root = tasks_root or _default_tasks_root()
@@ -865,7 +912,7 @@ def build_ui(
     # --- Internal callbacks ---
 
     from trace_bench.registry import _ALLOWED_BENCHES
-    from trace_bench.ui.compare import build_compare_tab, gain_chart, job_choices, load_job_rows
+    from trace_bench.ui.compare import build_compare_tab, gain_chart, initial_vs_final, job_choices, load_job_rows
 
     initial_config = next((p for p in initial_configs if Path(p).name == "smoke.yaml"), None)
     if initial_config:
@@ -936,7 +983,7 @@ def build_ui(
     def _load_job(runs_dir_text: str, selected_run: str, job_id: str) -> tuple:
         """Show evaluation and proposal evidence alongside the saved state snapshots."""
         if not selected_run or not job_id:
-            return "", "{}", "{}", "", "", "", "", "", "", "", "", {}, {}
+            return "", "{}", "{}", "", "", "", "", "", "", "", "", {}, {}, ""
         run_path = Path(selected_run)
         if not run_path.exists():
             run_path = Path(runs_dir_text) / selected_run
@@ -964,7 +1011,7 @@ def build_ui(
             d.get("final_state_yaml", json.dumps(d.get("final_state", {}), indent=2, ensure_ascii=False)),
             d.get("state_history_tail", ""),
             json.dumps(d.get("initial_state", {}), indent=2, ensure_ascii=False),
-            summary, record,
+            summary, record, initial_vs_final(d["job_meta"], record),
         )
 
     def _load_and_filter(
@@ -1010,32 +1057,7 @@ def build_ui(
 
     # --- Build UI ---
 
-    ui_css = """
-    .gradio-container [role="tablist"] {
-        position: sticky; top: 0; z-index: 20; background: var(--body-background-fill);
-    }
-    .tb-gain {width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums;}
-    .gradio-container .tb-gain :is(td, th) {text-align: left; padding: 10px; border: 0;
-        border-bottom: 1px solid var(--border-color-primary);}
-    .tb-gain td strong {font-variant-numeric: tabular-nums;}
-    .tb-gain th {position: sticky; top: 0; background: var(--block-background); z-index: 1;}
-    .tb-gain td {font-size: .9rem; overflow-wrap: anywhere; min-width: 90px;}
-    .tb-gain td:first-child, .tb-gain td:nth-child(2) {min-width: 145px; max-width: 260px;}
-    .tb-gain summary {cursor: pointer;}
-    .tb-axis {width: 120px; background: linear-gradient(90deg, transparent 49.5%, currentColor 50%, transparent 50.5%);
-              background-color: var(--background-fill-secondary); margin-top: 5px;}
-    @media (max-width: 760px) {
-        .gradio-container .tb-gain, .tb-gain tbody {display:block;}
-        .tb-gain thead {position:absolute; width:1px; height:1px; overflow:hidden;}
-        .tb-gain tr {display:grid; grid-template-columns: repeat(2, minmax(0, 1fr));
-            border-bottom:1px solid var(--border-color-primary); padding: 8px 0;}
-        .gradio-container .tb-gain tr td {display:block; min-width:0; max-width:none; border:none; padding:4px;}
-        .tb-gain tr td:is(:nth-child(-n+2), :last-child) {grid-column:span 2;}
-        .tb-gain td[data-label]::before {content:attr(data-label); display:block; font-size: .75rem; opacity:.8;}
-    }
-    """
-
-    with gr.Blocks(title="Trace-Bench UI", css=ui_css) as demo:
+    with demo:
         gr.Markdown("# Trace-Bench")
         runs = run_choices(initial_runs_dir)
         with gr.Row(equal_height=True):
@@ -1230,6 +1252,7 @@ def build_ui(
 
             with gr.Tab("Job Inspector"):
                 job_selector = gr.Dropdown(choices=[], label="Job · task, trainer, seed and ID")
+                case_gains = gr.HTML()
                 evidence = gr.JSON(label="Evaluation and selection")
                 with gr.Accordion("Per-example scores, paired statistics and checks", open=False):
                     evaluation = gr.JSON(label="evaluation.json")
@@ -1248,7 +1271,7 @@ def build_ui(
                     stdout_tail = gr.Textbox(label="stdout.log (tail)", lines=14, max_lines=30, interactive=False)
 
                 job_outputs = [job_dir, job_meta, job_results, events_head, tb_dir, stdout_tail, initial_state,
-                               best_state, final_state, state_history, initial_state_json, evidence, evaluation]
+                               best_state, final_state, state_history, initial_state_json, evidence, evaluation, case_gains]
                 for event in (run_selector.change, demo.load):
                     event(_load_jobs, inputs=shared, outputs=[job_selector, *job_outputs])
                 job_selector.input(_load_job, inputs=[*shared, job_selector], outputs=job_outputs)

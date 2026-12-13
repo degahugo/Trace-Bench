@@ -33,6 +33,7 @@ from trace_bench.llm import (
     openrouter_reasoning_kwargs,
 )
 from trace_bench.registry import load_task_bundle
+from trace_bench.stats import paired_evaluations
 from trace_bench.usage import BudgetExceeded
 
 RAG = "internal:rag_research_team"
@@ -69,36 +70,32 @@ def _receipt(decision: Decision) -> dict:
 
 
 def compare_cases(before: list[dict], after: list[dict]) -> dict:
-    """Compare the same documents, regardless of ordering, without dropping regressions."""
+    """Keep the workshop export format and add quality and call deltas to matched scores."""
+    def evaluation(rows: list[dict]) -> dict:
+        """The trial protocol already selects validation or the frozen test for both sides."""
+        return {"dataset": "trial", "example_ids": [r["case"] for r in rows],
+                "per_example": [r["score"] for r in rows]}
+
+    try:
+        result = paired_evaluations(evaluation(before), evaluation(after), include_cases=True, descriptive_only=True)
+    except ValueError as exc:
+        raise ValueError(f"Both trials must have the same distinct cases ({exc}).") from exc
+    if result["n_dropped"]:
+        raise ValueError("Both trials must have finite scores for all cases.")
     reference = {r["case"]: r for r in before}
-    if (
-        not reference
-        or len(reference) != len(before)
-        or len(before) != len(after)
-        or reference.keys() != {r["case"] for r in after}
-    ):
-        raise ValueError("Both trials must have the same distinct cases.")
+    matched = {r["case"]: r for r in result["cases"]}
     pairs = []
     for current in after:
         old = reference[current["case"]]
         pairs.append(
             {
-                "case": current["case"],
-                "before": old["score"],
-                "after": current["score"],
-                "gain": current["score"] - old["score"],
+                **matched[current["case"]],
                 "quality_gain": current["quality"] - old["quality"],
                 "call_change": current["calls"] - old["calls"],
             }
         )
-    gains = [p["gain"] for p in pairs]
-    return {
-        "cases": pairs,
-        "gain": mean(gains),
-        "wins": sum(g > 0 for g in gains),
-        "ties": gains.count(0),
-        "losses": sum(g < 0 for g in gains),
-    }
+    return {"cases": pairs, "gain": mean(p["gain"] for p in pairs),
+            **{key: result[key] for key in ("wins", "ties", "losses")}}
 
 
 def _batch_indices(size: int, batch: int, sampling: str, seed: int, offset: int) -> list[int]:

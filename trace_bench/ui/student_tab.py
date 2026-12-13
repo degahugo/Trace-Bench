@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import sys
 from functools import lru_cache
 from graphlib import TopologicalSorter
 from html import escape
@@ -13,6 +12,7 @@ from trace_bench.architectures import applicable_architectures
 from trace_bench.hitl import DecisionLog, FeedbackPolicy, HumanGate, SelectionPolicy
 from trace_bench.hitl_loop import param_values
 from trace_bench.student_lab import BATCHES, METHODS, TRACES, StudentLab, compare_cases
+from trace_bench.ui.compare import case_table, comparison_label
 from trace_bench.ui.human_tab import gate_tab_builder
 from trace_bench.usage import BudgetExceeded
 
@@ -63,14 +63,14 @@ def _diagram(serialized: str) -> str:
 
 
 def student_ui(lab: StudentLab) -> Any:
-    """Build the assignment UI, with the same live budget above every tab."""
-    import matplotlib
+    """Keep the original notebook entry point for the metered workshop profile."""
+    from trace_bench.ui import build_ui
 
-    # A standalone Gradio server must not initialize a GUI backend on a polling thread.
-    if "matplotlib.pyplot" not in sys.modules:
-        matplotlib.use("Agg")
-    import gradio as gr
+    return build_ui(workshop=lab)
 
+
+def build_workshop_tabs(gr: Any, lab: StudentLab, app: Any) -> None:
+    """Build the three assignment tabs with one live budget and a pair-specific review gate."""
     gate = HumanGate(log=DecisionLog(lab.directory / "human_decisions.jsonl"))
     train_cases = []
     if lab.j7:
@@ -163,7 +163,7 @@ def student_ui(lab: StudentLab) -> Any:
             + cases
         )
 
-    def paired(trial: int, reference: int | None) -> tuple[str, list]:
+    def paired(trial: int, reference: int | None) -> str:
         """Compare any two validation trials or show the immutable paired test."""
         rows = {r["id"]: r for r in lab.trials() if r["status"] == "complete"}
         current = rows.get(trial)
@@ -176,15 +176,13 @@ def student_ui(lab: StudentLab) -> Any:
             reference = result["reference"]
         else:
             old = rows.get(reference)
+            if reference == trial:
+                raise ValueError("Choose two different validation trials.")
             if not old or old["task"] != current["task"] or current["kind"] != "trial" or old["kind"] != "trial":
                 raise ValueError("Use two validation trials for the same dataset or leave the reference blank.")
             result = compare_cases(old["scores"], current["scores"])
-        label = (
-            f"#{trial} vs #{reference} · mean gain {result['gain']:+.5f} · "
-            f"{result['wins']} wins, {result['ties']} ties, {result['losses']} losses"
-        )
-        columns = ["case", "before", "after", "gain", "quality_gain", "call_change"]
-        return label, [[p[key] for key in columns] for p in result["cases"]]
+        split = "Validation" if current["kind"] == "trial" else "Frozen test"
+        return case_table(current["task"], result, f"#{trial} vs #{reference} · {split}")
 
     def inspect_trials() -> tuple[str, list, str]:
         """Refresh ancestry and the exact optimizer-bound graph, including pending steps."""
@@ -235,10 +233,7 @@ def student_ui(lab: StudentLab) -> Any:
         )
         return html, requests, "".join(pictures)
 
-    with gr.Blocks(
-        title="Trace-Bench student workshop",
-        css="#pair-budget {position:sticky;top:0;z-index:5;background:var(--background-fill-primary);padding:8px}",
-    ) as app:
+    with app:
         banner = gr.Markdown(balance, elem_id="pair-budget")
         timer = gr.Timer(2)
         timer.tick(balance, outputs=banner, queue=False)
@@ -475,12 +470,11 @@ def student_ui(lab: StudentLab) -> Any:
                     reference_id = gr.Number(
                         label="Reference ID · 0 for recorded comparison", precision=0, minimum=0, value=0
                     )
-                    compare = gr.Button("Compare documents")
-                gains = gr.Markdown()
-                pairs = gr.Dataframe(
-                    headers=["Document", "Before", "After", "Gain", "Quality Δ", "Calls Δ"], interactive=False
-                )
-                compare.click(paired, [trial_id, reference_id], [gains, pairs])
+                    compare = gr.Button(comparison_label(lab.tasks[0]))
+                gains = gr.HTML()
+                for control in (trial_id, reference_id):
+                    control.input(lambda: "", outputs=gains, queue=False)
+                compare.click(paired, [trial_id, reference_id], gains)
             export = gr.File(label="Assignment results")
             gr.Button("Export results.json").click(download, outputs=export)
             with gr.Accordion("Optimizer requests · feedback, adjacency lists and bytes", open=False):
@@ -489,4 +483,3 @@ def student_ui(lab: StudentLab) -> Any:
                 )
             diagrams = gr.HTML(label="Graphs transmitted to the optimizer")
             timer.tick(inspect_trials, outputs=[table, graphs, diagrams], queue=False)
-    return app

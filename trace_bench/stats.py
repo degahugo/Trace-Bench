@@ -37,7 +37,7 @@ def _clean(xs: Sequence[Any]) -> List[float]:
     for x in xs:
         try:
             v = float(x)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             continue
         if math.isfinite(v):
             out.append(v)
@@ -179,9 +179,10 @@ def noise_floor(repeated_scores: Sequence[Any], confidence: float = 0.95) -> Dic
 
 
 def paired_evaluations(
-    left: dict[str, Any], right: dict[str, Any], *, external: bool = False, **kwargs: Any,
+    left: dict[str, Any], right: dict[str, Any], *, external: bool = False,
+    include_cases: bool = False, **kwargs: Any,
 ) -> dict[str, Any]:
-    """Align score vectors by split and unique example ID before computing statistics."""
+    """Align by split and unique ID. Only materialize individual gains for interactive views."""
     a, b = left.get("per_example"), right.get("per_example")
     if not isinstance(a, list) or not isinstance(b, list) or not a or not b:
         raise ValueError("no per-example scores for this split")
@@ -193,7 +194,8 @@ def paired_evaluations(
         raise ValueError("different evaluation splits")
     if external and "example_ids" not in left and "example_ids" not in right:
         # ExternalRunWriter historically accepts positionally paired vectors.
-        return {**paired_comparison(a, b, **kwargs), "identity_verified": False,
+        positions = [str(i + 1) for i in range(len(a))] if include_cases else None
+        return {**paired_comparison(a, b, case_ids=positions, **kwargs), "identity_verified": False,
                 "warning": "External scores paired by position only. Example identity is unverified."}
     if not isinstance(left.get("dataset"), str) or not left["dataset"].strip():
         raise ValueError("missing evaluation split")
@@ -205,7 +207,8 @@ def paired_evaluations(
     if set(x) != set(y):
         raise ValueError("different example IDs")
     scores = dict(zip(y, b))
-    return {**paired_comparison(a, [scores[i] for i in x], **kwargs), "identity_verified": True}
+    return {**paired_comparison(a, [scores[i] for i in x], case_ids=x if include_cases else None, **kwargs),
+            "identity_verified": True}
 
 
 def paired_comparison(
@@ -216,31 +219,42 @@ def paired_comparison(
     seed: int = 0,
     confidence: float = 0.95,
     tie_tol: float = 0.0,
+    case_ids: Sequence[str] | None = None,
+    descriptive_only: bool = False,
 ) -> Dict[str, Any]:
     """Compare B against A on the same examples (``b[i] - a[i]``).
 
-    Pairs where either value is missing or non-finite are dropped (reported
+    Pairs with a missing value or non-finite score or change are dropped (reported
     in ``n_dropped``). Returns the mean difference, paired t-test, exact sign
-    test, percentile-bootstrap CI and Cohen's d_z.
+    test, percentile-bootstrap CI and Cohen's d_z. Interactive summaries can
+    skip inference and request rows with the same filtering as the statistics.
     """
     if len(a) != len(b):
         raise ValueError(f"paired_comparison needs equal lengths, got {len(a)} and {len(b)}")
+    if case_ids is not None and len(case_ids) != len(a):
+        raise ValueError("Expected one case ID per score pair")
     pairs = []
-    for x, y in zip(a, b):
+    cases = []
+    for i, (x, y) in enumerate(zip(a, b)):
         cx, cy = _clean([x]), _clean([y])
-        if cx and cy:
+        if cx and cy and math.isfinite(cy[0] - cx[0]):
             pairs.append((cx[0], cy[0]))
+            if case_ids is not None:
+                cases.append({"case": case_ids[i], "before": cx[0], "after": cy[0], "gain": cy[0] - cx[0]})
     n = len(pairs)
     d = [y - x for x, y in pairs]
-    out: Dict[str, Any] = {"n": n, "n_dropped": len(a) - n, "mean_a": None, "mean_b": None, "mean_diff": None,
-                           "sd_diff": None, "t": None, "df": None, "p_t": None, "wins": 0, "losses": 0,
-                           "ties": 0, "p_sign": 1.0, "ci_low": None, "ci_high": None, "d_z": None}
-    if n == 0:
-        return out
     wins = sum(1 for v in d if v > tie_tol)
     losses = sum(1 for v in d if v < -tie_tol)
-    out.update(mean_a=_mean([x for x, _ in pairs]), mean_b=_mean([y for _, y in pairs]), mean_diff=_mean(d),
-               wins=wins, losses=losses, ties=n - wins - losses, p_sign=sign_test(wins, losses))
+    out: Dict[str, Any] = {"n": n, "n_dropped": len(a) - n, "mean_a": None, "mean_b": None, "mean_diff": None,
+                           "wins": wins, "losses": losses, "ties": n - wins - losses}
+    if case_ids is not None:
+        out["cases"] = cases
+    if n:
+        out.update(mean_a=_mean([x for x, _ in pairs]), mean_b=_mean([y for _, y in pairs]), mean_diff=_mean(d))
+    if descriptive_only:
+        return out
+    out.update(sd_diff=None, t=None, df=None, p_t=None, p_sign=sign_test(wins, losses),
+               ci_low=None, ci_high=None, d_z=None)
     if n < 2:
         return out
     sd = _sd(d)
