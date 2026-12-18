@@ -265,6 +265,16 @@ def build_workshop_tabs(gr: Any, lab: StudentLab, app: Any) -> None:
                 ["system_prompt", "memory"], value=["system_prompt"], label="Trainable state", interactive=False
             )
             hypothesis = gr.Textbox(label="Hypothesis")
+            #  instruction transmise à l'optimiseur (optimizer_kwargs.objective) : modifiable et réinitialisable.
+            objective = gr.Textbox(
+                lab.default_objective(lab.tasks[0]) if lab.j7 else "",
+                label="Optimizer objective (inherited from the parent)",
+                lines=3,
+                visible=lab.j7,
+            )
+            with gr.Row(visible=lab.j7):
+                objective_note = gr.Markdown("Task default")
+                reset_objective = gr.Button("Reset objective", size="sm")
             with gr.Row():
                 trace = gr.Dropdown(TRACES, value="off", label="Graph sent to optimizer")
                 sampling = gr.Dropdown(BATCHES, value="sequential", label="Batch sampling")
@@ -326,10 +336,15 @@ def build_workshop_tabs(gr: Any, lab: StudentLab, app: Any) -> None:
                 patience_steps: int,
                 min_delta: float,
                 low_score: float,
-                top_k: int,
+                                top_k: int,
                 close_margin: float,
+                objective_text: str,
             ) -> dict:
                 """Submit the displayed intervention with its chosen parent and reviewer."""
+                # Texte inchangé : l'essai hérite de son parent. Texte modifié : il est envoyé tel quel.
+                edited = None
+                if lab.j7 and objective_text != lab.inherited_objective(t, p):
+                    edited = objective_text
                 return submit(
                     t,
                     a,
@@ -344,6 +359,7 @@ def build_workshop_tabs(gr: Any, lab: StudentLab, app: Any) -> None:
                     feedback=FeedbackPolicy(f, first_k, patience_steps, min_delta, low_score),
                     selection=SelectionPolicy(s, top_k, close_margin),
                     gate=gate,
+                    objective=edited,
                 )
 
             def confirm_parent(t: str, p: int, checked: bool) -> dict | None:
@@ -417,6 +433,19 @@ def build_workshop_tabs(gr: Any, lab: StudentLab, app: Any) -> None:
             parent.input(arches, [task, parent], arch).then(targets, [task, arch, parent], target)
             arch.input(targets, [task, arch, parent], target)
             parent.change(saved_state, [task, parent], [saved, summary])
+            if lab.j7:
+
+                def show_objective(t: str, p: int | None) -> tuple[str, str]:
+                    """Afficher l'instruction héritée du parent choisi."""
+                    return lab.inherited_objective(t, p), f"Inherited from parent #{p}" if p else "Task default"
+
+                def reset(t: str) -> tuple[str, str]:
+                    """Revenir à l'instruction d'origine de la tâche."""
+                    return lab.default_objective(t), "Task default (reset)"
+
+                parent.change(show_objective, [task, parent], [objective, objective_note])
+                reset_objective.click(reset, task, [objective, objective_note])
+                objective.input(lambda: "Edited: sent as is with the next trial", None, objective_note)
             confirm.input(confirm_parent, [task, parent, confirm], confirmed_plan)
             for comp in (task, parent, arch, status):
                 comp.change(lambda: (False, None), outputs=[confirm, confirmed_plan], queue=False)
@@ -449,6 +478,7 @@ def build_workshop_tabs(gr: Any, lab: StudentLab, app: Any) -> None:
                     threshold,
                     shortlist,
                     margin,
+                    objective,
                 ],
                 status,
             ).success(refresh, [task, parent], [parent, arch])

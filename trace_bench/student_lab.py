@@ -483,6 +483,19 @@ class StudentLab:
             result["guide"].set_trace_bench_context(mode=self.mode)
         return result
 
+    def default_objective(self, task: str) -> str:
+        """Instruction d'origine de la tâche (optimizer_kwargs.objective). Sert au bouton Reset."""
+        
+        return self.bundle(task)["optimizer_kwargs"]["objective"]
+
+    def inherited_objective(self, task: str, parent: int | None) -> str:
+        """Instruction reçue par un nouvel essai : celle du parent, sinon celle d'origine."""
+        for trial in self.trials():
+            if trial["id"] == parent and trial["task"] == task and trial.get("objective"):
+                return trial["objective"]
+        
+        return self.default_objective(task)
+
     @staticmethod
     def split_size(task: str) -> int:
         """Return the common train, validation and test size for this exercise."""
